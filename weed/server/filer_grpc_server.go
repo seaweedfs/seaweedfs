@@ -409,17 +409,20 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	// Evaluate the optional precondition against the current entry while the
 	// path lock is held, so the check and the write are atomic on this filer.
-	// The fetched entry is then handed to CreateEntry below so it does not look
-	// the same path up again under the lock. A transactional create always
-	// looks here: only a lookup outside a transaction removes an expired entry.
+	// What it finds is then handed to CreateEntry below so it does not look
+	// the same path up again under the lock. A transactional create looks for
+	// itself, which will do if any entry has it refused.
 	var existing *filer.Entry
-	if conditionIsSet(req.Condition) || scopeKeepOnly(ctx) || transactional {
-		current, findErr := fs.filer.FindEntry(ctx, fullpath)
+	nothingThere := false
+	onlyNew := transactional && !isPathScoped(ctx) && !fs.filer.IsUnderRemoteMount(fullpath) &&
+		(onlyIfNotExists(req.Condition) || req.OExcl && !conditionIsSet(req.Condition))
+	if !onlyNew && (conditionIsSet(req.Condition) || scopeKeepOnly(ctx) || transactional) {
+		current, nothing, findErr := fs.filer.FindEntryForCreate(ctx, fullpath)
 		if findErr != nil && findErr != filer_pb.ErrNotFound {
 			return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry condition check %s: %w", fullpath, findErr)
 		}
 		if findErr == filer_pb.ErrNotFound {
-			current = nil
+			current, nothingThere = nil, nothing
 		}
 		// Another filer may be writing the hard-linked file: the condition is
 		// checked on what it leaves, not on what this create would wait behind.
@@ -452,9 +455,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// those of the entry actually replaced.
 	if !routed && fs.filer.RefusesConflictingCommits(ctx, fullpath) {
 		current := existing
-		if !scopeKeepOnly(ctx) {
+		if !scopeKeepOnly(ctx) && !nothingThere {
 			var findErr error
-			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			if current, nothingThere, findErr = fs.filer.FindEntryForCreate(filer.WithoutRemoteFetch(ctx), fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, findErr)
 			}
 		}
@@ -547,6 +550,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if transactional {
 		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
 	} else {
+		if nothingThere && len(req.Entry.GetChunks()) < filer.SmallChunkManifestBatch { // else they took a while to fold
+			ctx = filer.WithNothingAt(ctx, fullpath)
+		}
 		createErr = fs.filer.CreateEntry(ctx, newEntry, existing, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, so.MaxFileNameLength)
 	}
 
@@ -1378,12 +1384,15 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	if target == "" {
 		target = mutationPath(m)
 	}
-	current, err := fs.filer.FindEntry(ctx, target)
+	current, nothing, err := fs.filer.FindEntryForCreate(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {
 		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
 	}
 	if err == filer_pb.ErrNotFound {
 		current = nil
+	}
+	if nothing {
+		ctx = filer.WithNothingAt(ctx, target)
 	}
 	if held, current, release, err = fs.filer.HoldLinkOfName(ctx, target, current); err != nil {
 		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
