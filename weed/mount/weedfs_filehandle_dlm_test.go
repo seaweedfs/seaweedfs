@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -369,5 +370,36 @@ func TestDlmInterruptedWriteOpenDoesNotWaitForARead(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the interrupted open waits for the read")
+	}
+}
+
+// An open that is interrupted while it reads the entry after the lock leaves that
+// to the open that waits for it.
+func TestDlmInterruptedReadAfterTheLock(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lookup := filer.lookupEntry
+	opened := make(chan chan FileHandleId, 1)
+	var reads atomic.Int32
+	filer.lookupEntry = func(r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+		if r.Name == "file" && filer.holds("/file") && reads.Add(1) == 1 {
+			opened <- openToWrite(t, wfs, inode)
+			time.Sleep(300 * time.Millisecond) // the second open waits for the first
+			cancel()
+		}
+		return lookup(r)
+	}
+	if _, _, code := wfs.AcquireHandle(ctx, inode, syscall.O_RDWR, 0, 0); code != fuse.EINTR {
+		t.Errorf("interrupted open = %v, want EINTR", code)
+	}
+	second := mustOpen(t, <-opened)
+	if reads.Load() < 2 {
+		t.Error("the second open went on with the entry from before the lock")
+	}
+	wfs.ReleaseHandle(second)
+	if filer.holds("/file") {
+		t.Error("the lock was not given back at the last close")
 	}
 }

@@ -61,6 +61,7 @@ import (
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	dlmAsk                      empty: it ends with the open that waits.
+//	dlmUnread                   empty: set with dlmLock only.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
 //	former                      dropped: read state of a few seconds, the content of the file before

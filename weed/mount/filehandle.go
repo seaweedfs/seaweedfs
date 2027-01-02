@@ -215,6 +215,9 @@ type FileHandle struct {
 	// after it, if any.
 	dlmAsk atomic.Pointer[dlmAsk]
 
+	// dlmUnread is set from when an open gets dlmLock until the entry is read.
+	dlmUnread atomic.Bool
+
 	// remoteInstallMu keeps a remote install from splitting an upload's
 	// append to the entry and its chunk group. An invalidate can
 	// destroy dirty pages under entryLock, so uploads holding attachLock
