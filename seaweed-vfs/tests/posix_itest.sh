@@ -266,7 +266,7 @@ else
 fi
 
 # ---- a folder with the set-group-ID bit -----------------------------------
-got=$(python3 - "$TD/team" <<'PY' 2>&1
+got=$(python3 - "$TD/team" "$(stat -f -c %T "$TD")" <<'PY' 2>&1
 import os, stat, sys, time
 top, root = sys.argv[1], os.geteuid() == 0
 others = [1] if root else [g for g in os.getgroups() if g != os.getegid()]
@@ -298,11 +298,11 @@ time.sleep(1.5)  # past the attribute caches
 for name in names:
     check(name)
 
-def program(name, groups):  # "denied" if the mount is not for other users
+def program(name, gid, groups):  # "denied" if the mount is not for other users
     pid = os.fork()
     if pid == 0:
         os.setgroups(groups)
-        os.setgid(12345)
+        os.setgid(gid)
         os.setuid(12345)
         try:
             create(name + ".plain")
@@ -318,11 +318,13 @@ def program(name, groups):  # "denied" if the mount is not for other users
     return os.path.exists(name) and bool(os.stat(name).st_mode & stat.S_ISGID)
 
 if root:
-    got = program("outsider", []), program("member", others)
-    if got == ("denied", "denied"):
+    got = program("outsider", 12345, []), program("member", others[0], [])
+    if sys.argv[2] != "nfs":  # its server may look up the other groups itself (manage-gids)
+        got += (program("other", 12345, others),)
+    if set(got) == {"denied"}:
         print("denied")
-    elif got != (False, True):
-        print("set-group-ID programs of an outsider and a member:", *got)
+    elif got[0] is not False or not all(each is True for each in got[1:]):
+        print("set-group-ID programs of an outsider and of members:", *got)
 PY
 )
 case "$got" in
