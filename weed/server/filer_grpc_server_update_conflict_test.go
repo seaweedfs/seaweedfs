@@ -263,8 +263,11 @@ func (s *countedTransactions) FindEntry(ctx context.Context, p util.FullPath) (*
 }
 
 func (s *countedTransactions) CommitTransaction(ctx context.Context) error {
-	s.open--
-	return s.conflictRefusingStore.CommitTransaction(ctx)
+	err := s.conflictRefusingStore.CommitTransaction(ctx)
+	if err == nil { // else it is rolled back
+		s.open--
+	}
+	return err
 }
 
 func (s *countedTransactions) RollbackTransaction(ctx context.Context) error {
@@ -304,6 +307,62 @@ func TestUpdateEntryTakesOneTransactionWithoutManifests(t *testing.T) {
 			}
 			if got := store.commitCount(); got != tc.commits || store.open != 0 {
 				t.Errorf("%d transactions committed, want %d, and %d left open", got, tc.commits, store.open)
+			}
+		})
+	}
+}
+
+// An update that is refused, or finds nothing, has looked the entry up in one transaction,
+// and commits it: the lookup can have removed an expired entry. Refused for a state that
+// another writer changed meanwhile, it looks again.
+func TestRefusedUpdateTakesOneTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		expected       string // of the extended attribute "v", which is "1"
+		gone, manifest bool
+		conflict       bool
+		code           codes.Code
+		commits        int
+	}{
+		{name: "precondition not met", expected: "0", code: codes.FailedPrecondition, commits: 1},
+		{name: "precondition not met, with a manifest", expected: "0", manifest: true, code: codes.FailedPrecondition, commits: 1},
+		{name: "no entry", expected: "1", gone: true, code: codes.NotFound, commits: 1},
+		{name: "met by another writer meanwhile", expected: "2", conflict: true, code: codes.OK, commits: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, base, _ := updateConflictServer(t, func(entries map[string]*filer.Entry) {
+				stored := entries["/ckpt/run/f"].ShallowClone()
+				stored.Extended = map[string][]byte{"v": []byte("2")}
+				entries["/ckpt/run/f"] = stored
+			})
+			if !tc.conflict {
+				base.refuse = nil
+			}
+			stored := base.entries["/ckpt/run/f"]
+			stored.Extended = map[string][]byte{"v": []byte("1")}
+			stored.Chunks[0].IsChunkManifest = tc.manifest
+			if tc.gone {
+				delete(base.entries, "/ckpt/run/f")
+			}
+			store := &countedTransactions{conflictRefusingStore: conflictRefusingStore{base}}
+			server.filer.Store = filer.NewFilerStoreWrapper(store)
+			req := updateOfF(updatedChunk)
+			req.ExpectedExtended = map[string][]byte{"v": []byte(tc.expected)}
+
+			_, err := server.UpdateEntry(context.Background(), req)
+
+			if status.Code(err) != tc.code {
+				t.Fatalf("UpdateEntry: %v, want %v", err, tc.code)
+			}
+			if got := store.commitCount(); got != tc.commits || store.begun != tc.commits || store.open != 0 {
+				t.Errorf("%d transactions, %d committed, want %d, and %d left open", store.begun, got, tc.commits, store.open)
+			}
+			if !tc.gone {
+				want := storedChunk
+				if tc.code == codes.OK {
+					want = updatedChunk
+				}
+				checkChunk(t, base, "/ckpt/run/f", want)
 			}
 		})
 	}

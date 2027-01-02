@@ -2425,13 +2425,22 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		if err != nil && !errors.Is(err, filer.ErrTransactionConflict) {
 			return &filer_pb.UpdateEntryResponse{}, err
 		}
-		if err != nil || refusal != nil || !replacedAtOnce(entry) {
+		if err != nil || refusal == nil && !replacedAtOnce(entry) {
 			rollback()
 			observed = nil
 		}
 	}
-	if begun == nil {
-		if _, err := fs.runEntryTransaction(ctx, lockPath, read); err != nil {
+	if begun == nil || refusal != nil {
+		lookedUp := begun
+		begun = nil // continueEntryTransaction ends it
+		_, err := fs.continueEntryTransaction(ctx, lookedUp, lockPath, func(ctx context.Context) error {
+			if lookedUp != nil { // what it was refused for holds if this commits
+				lookedUp = nil
+				return nil
+			}
+			return read(ctx)
+		})
+		if err != nil {
 			return &filer_pb.UpdateEntryResponse{}, err
 		}
 	}
