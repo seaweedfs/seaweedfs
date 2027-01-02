@@ -35,3 +35,35 @@ func TestFollowThroughNow(t *testing.T) {
 		}
 	}
 }
+
+// resendingFiler goes back in its log, and has two events with one stamp.
+type resendingFiler struct {
+	*treewalktest.Filer
+}
+
+func (f resendingFiler) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	for i, name := range []string{"a", "b", "c"} {
+		if err := stream.Send(&filer_pb.SubscribeMetadataResponse{
+			Directory:         "/",
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}},
+			TsNs:              req.SinceNs + []int64{2, 2, 1}[i],
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestFollowThroughNowLeavesNoEventOut(t *testing.T) {
+	client := treewalktest.Serve(t, resendingFiler{treewalktest.NewFiler()})
+	var got []string
+	if err := FollowThroughNow(t.Context(), client, "test", "/", time.Now().UnixNano(), func(event *filer_pb.SubscribeMetadataResponse) error {
+		got = append(got, event.EventNotification.NewEntry.GetName())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a", "b", "c"}; !slices.Equal(got, want) {
+		t.Errorf("got the changes %v, want %v", got, want)
+	}
+}

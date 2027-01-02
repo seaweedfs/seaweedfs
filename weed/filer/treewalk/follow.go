@@ -45,8 +45,10 @@ const (
 	maxLogLag = 5 * time.Minute
 )
 
-// FollowThroughNow is Follow up to the last change that was made before the call,
-// by any of the filers on the store of the one that is asked.
+// FollowThroughNow passes each the events that Follow does, up to the last change that
+// was made before the call, by any of the filers on the store of the one that is asked.
+// It leaves out none that is not stamped above the one before: two filers can stamp
+// alike, and a filer can go back in its log. So an event can come twice.
 func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix string, sinceNs int64, each func(event *filer_pb.SubscribeMetadataResponse) error) error {
 	var untilNs int64
 	if err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
@@ -67,8 +69,12 @@ func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientNa
 	if err := waitForSnapshot(waitCtx, client, util.FullPath(prefix), untilNs); err != nil {
 		return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, untilNs), err)
 	}
-	_, err := Follow(ctx, client, clientName, prefix, sinceNs, untilNs, each)
-	return err
+	return subscribe(ctx, client, clientName, prefix, sinceNs, untilNs, func(event *filer_pb.SubscribeMetadataResponse) error {
+		if event.EventNotification == nil {
+			return nil
+		}
+		return each(event)
+	})
 }
 
 // subscribe streams the responses of one metadata subscription to each, up to

@@ -453,7 +453,7 @@ func (c *Client) AdjustedUrl(location *filer_pb.Location) string { return locati
 func (c *Client) GetDataCenter() string                          { return "" }
 
 // Serve serves f until the test ends.
-func Serve(t testing.TB, f *Filer) *Client {
+func Serve(t testing.TB, f filer_pb.SeaweedFilerServer) *Client {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
