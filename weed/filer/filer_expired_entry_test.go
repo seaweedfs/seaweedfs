@@ -204,6 +204,39 @@ func TestFindEntryKeepsAReplacementFromAnotherFiler(t *testing.T) {
 	}
 }
 
+// Another filer deletes a name of the file while an expired one waits for the file's lock.
+// The event of the expired one has the count of the names that were left then.
+func TestAnExpiredLinkedNameIsAnnouncedWithItsCount(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	id := linkedFile(t, store, "/logs/a", "/logs/b", "/logs/c")
+	shared := store.entries["/logs/a"]
+	shared.Crtime, shared.TtlSec = shared.Mtime, 120
+	shared.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.kv[string(id)] = encodeLinkRecord(t, shared)
+	waited := false
+	CountLinksForTesting(f)
+	f.SetLinkLock(func(context.Context, HardLinkId) (func(), func() bool, error) {
+		if !waited {
+			waited = true
+			delete(store.entries, "/logs/b")
+			setLinkCount(t, store, id, 2)
+		}
+		return func() {}, func() bool { return true }, nil
+	})
+
+	if _, err := f.FindEntry(context.Background(), "/logs/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("lookup of the expired name: %v", err)
+	}
+	if count := linkCount(t, store, id); !waited || count != 1 {
+		t.Fatalf("%d names counted, and %v waited for the lock", count, waited)
+	}
+	deletes := announcedDeletes(t, f)
+	if len(deletes) != 1 || deletes[0].EventNotification.OldEntry.HardLinkCounter != 2 {
+		t.Fatalf("announced %v, want one delete with a count of 2", deletes)
+	}
+}
+
 type failingDeleteStore struct {
 	*stubFilerStore
 }

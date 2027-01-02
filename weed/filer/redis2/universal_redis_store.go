@@ -234,7 +234,12 @@ func (store *UniversalRedis2Store) DeleteEntry(ctx context.Context, fullpath uti
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
+	return store.unlistDeleted(ctx, fullpath)
+}
 
+// unlistDeleted takes the name of the entry at fullpath, whose value is gone, out of its
+// directory.
+func (store *UniversalRedis2Store) unlistDeleted(ctx context.Context, fullpath util.FullPath) (err error) {
 	dir, name := fullpath.DirAndName()
 	if store.isSuperLargeDirectory(dir) {
 		return nil
@@ -659,9 +664,11 @@ func (store *UniversalRedis2Store) DeleteEntryIf(ctx context.Context, fullpath u
 			return false, nil
 		}
 	}
-	// redis may have expired the value: its name still needs the not-found repair
-	dir, name := fullpath.DirAndName()
-	store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
+	// Redis can have expired the value: its name still has to go. A listing takes out
+	// one that stays.
+	if err := store.unlistDeleted(ctx, fullpath); err != nil {
+		glog.V(0).InfofCtx(ctx, "expire %s: %v", fullpath, err)
+	}
 	return true, nil
 }
 

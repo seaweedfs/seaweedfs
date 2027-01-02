@@ -723,9 +723,15 @@ func (h *afterCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 	}
 }
 
-// Another filer creates the path while DeleteEntry is between dropping the value
-// and unlisting the name. The create found the name listed and added none.
+// Another filer creates the path while DeleteEntry or DeleteEntryIf is between dropping
+// the value and unlisting the name. The create found the name listed and added none.
 func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conditional %v", conditional), func(t *testing.T) { testKeepsTheNameOfARecreatedEntry(t, conditional) })
+	}
+}
+
+func testKeepsTheNameOfARecreatedEntry(t *testing.T, conditional bool) {
 	for _, tc := range []struct {
 		name     string
 		recreate bool
@@ -744,7 +750,14 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 			store, dir := newTestStore(t, "")
 			path := dir.Child("file")
 			insertTestEntry(t, store, path, 0)
-			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "del"}, do: func(func() error) error {
+			deletes := "del"
+			if conditional {
+				deletes = "evalsha"
+				if err := store.Client.ScriptLoad(context.Background(), deleteIfUnchangedScript).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: deletes}, do: func(func() error) error {
 				if tc.recreate {
 					insertTestEntry(t, store, path, 0)
 				}
@@ -754,7 +767,11 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 				store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "zrem"}, do: tc.removal})
 			}
 
-			if err := store.DeleteEntry(context.Background(), path); (err != nil) != tc.wantErr {
+			if conditional {
+				if gone, err := store.DeleteEntryIf(context.Background(), path, func(*filer.Entry) bool { return true }); err != nil || !gone {
+					t.Fatalf("DeleteEntryIf: gone %v, %v", gone, err)
+				}
+			} else if err := store.DeleteEntry(context.Background(), path); (err != nil) != tc.wantErr {
 				t.Fatalf("DeleteEntry: %v", err)
 			}
 
