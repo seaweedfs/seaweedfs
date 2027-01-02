@@ -21,7 +21,7 @@ import (
 // CopyInlineContent writes the decrypted content and any trailing hole left
 // by growing an inline file. A smaller recorded size never cuts off content.
 func CopyInlineContent(entry *filer_pb.Entry, writeFunc func([]byte) error) error {
-	content, err := MaybeDecryptContent(entry.Content, entry)
+	content, err := MaybeDecryptContent(context.Background(), entry.Content, entry)
 	if err != nil {
 		return fmt.Errorf("decrypt inline SSE content: %w", err)
 	}
@@ -93,7 +93,7 @@ func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, 
 		entry.Chunks = chunks
 	}
 	reader := filer.NewFileReader(filerSource, entry)
-	decrypted, err := MaybeDecryptReader(reader, entry, filerSource.LookupFileId)
+	decrypted, err := MaybeDecryptReader(context.Background(), reader, entry, filerSource.LookupFileId)
 	if err != nil {
 		CloseReader(reader)
 		return err

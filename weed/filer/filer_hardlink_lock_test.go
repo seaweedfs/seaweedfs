@@ -106,3 +106,30 @@ func TestLinkRecordsDoNotWaitForEachOther(t *testing.T) {
 	}
 	wrapper.linkLocks.ReleaseLock(string(id), lock)
 }
+
+// The lock of a contended file would be let go before the commit of a transaction that
+// is open already, and the wait for it would use up the time such a transaction has.
+func TestContendedLinkIsNotLockedInsideATransaction(t *testing.T) {
+	wrapper := countingWrapper(newVersionedStore())
+	var locks int
+	wrapper.linkLock = func(context.Context, HardLinkId) (func(), func() bool, error) {
+		locks++
+		return func() {}, func() bool { return true }, nil
+	}
+	id := NewHardLinkId()
+	wrapper.contendedLinks.note(id)
+
+	_, release, err := wrapper.holdLink(context.Background(), id)
+	require.NoError(t, err)
+	release()
+	require.Equal(t, 1, locks)
+
+	f := &Filer{Store: wrapper}
+	txCtx, err := f.BeginTransaction(context.Background())
+	require.NoError(t, err)
+	defer f.RollbackTransaction(txCtx)
+	_, release, err = wrapper.holdLink(txCtx, id)
+	require.NoError(t, err)
+	release()
+	require.Equal(t, 1, locks)
+}

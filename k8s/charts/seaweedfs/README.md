@@ -44,6 +44,76 @@ level: Helm gives parent global values precedence over subchart global values,
 so setting it there would give both accounts the same name again.
 For a single cluster, the default account name is still `seaweedfs`.
 
+### Several filer groups in one cluster
+
+Filers with the same `filer.filerGroup` share their metadata, and each bucket
+belongs to one group. One release runs the masters, the volume servers, and the
+admin server and workers, which serve every group:
+
+```yaml
+# cluster.yaml: helm install cluster seaweedfs/seaweedfs -n storage -f cluster.yaml
+filer:
+  enabled: false
+admin:
+  enabled: true
+  secret:
+    existingSecret: admin-login
+    userKey: user
+    pwKey: password
+worker:
+  enabled: true
+```
+
+Each group is one more release, with filers and S3 gateways only:
+
+```yaml
+# east.yaml: helm install east seaweedfs/seaweedfs -n storage -f east.yaml
+global:
+  seaweedfs:
+    masterServer: cluster-seaweedfs-master.storage:9333
+    serviceAccountName: east
+master:
+  enabled: false
+volume:
+  enabled: false
+filer:
+  filerGroup: east
+  replicas: 3
+  data:
+    type: persistentVolumeClaim
+    size: 50Gi
+s3:
+  enabled: true
+```
+
+* Filers of two groups must not share a directory. With the default `hostPath`
+  storage, give each group its own `filer.data.hostPathPrefix`.
+* All releases need the same JWT signing keys, but each one generates its own.
+  Keep the keys in a Secret and set them in every release, with
+  `WEED_JWT_FILER_SIGNING_KEY` and the two `_READ_KEY` ones for the other
+  `jwtSigning` options that are on:
+
+  ```yaml
+  global:
+    seaweedfs:
+      extraEnvironmentVars:
+        WEED_JWT_SIGNING_KEY:
+          secretKeyRef:
+            name: signing-keys
+            key: volumeWrite
+  ```
+
+* With `enableSecurity`, the certificates of all releases must come from one CA:
+  use `certificates.externalCertificates`.
+* With `networkPolicy.enabled`, let the releases reach each other through
+  `networkPolicy.extraIngress`. S3 gateways forward requests for a bucket of
+  another group to the gateways of that group.
+* `s3.createBuckets` creates buckets in the filer group of the release.
+* In the pods of a group, start the shell with its name:
+  `weed shell -filerGroup=east`.
+
+To keep an admin server to one group, set `admin.extraArgs: ["-filerGroup=east"]`.
+
 ## Info:
 * master/filer/volume are stateful sets with anti-affinity on the hostname,
 so your deployment will be spread/HA.

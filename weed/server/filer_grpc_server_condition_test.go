@@ -474,14 +474,15 @@ func TestCreateEntryReadsThePathOnce(t *testing.T) {
 		t.Fatalf("one create should read the path once: existing=%d nil=%d", withExisting, withNil)
 	}
 
-	// And the create has to use what it was given, not just count one read: over
-	// an empty store only the update branch carries crtime from the entry passed
-	// in, so a create that ignored it would look the path up, find nothing, and
-	// insert a row with no crtime.
+	// And the create has to use what it was given, not just count one read: a
+	// create that ignored it would look the path up and keep the stored crtime.
 	store3 := newRenameTestStore()
+	stored := existing.ShallowClone()
+	stored.Attr.Crtime = time.Unix(1600000000, 0)
+	store3.entries["/test/obj"] = stored
 	f3 := newRenameTestFiler(t, store3)
 	if err := f3.CreateEntry(context.Background(), newEntry(), existing, false, false, nil, true, f3.MaxFilenameLength); err != nil {
-		t.Fatalf("create over an empty store: %v", err)
+		t.Fatalf("create over an entry with another crtime: %v", err)
 	}
 	got, err := store3.FindEntry(context.Background(), "/test/obj")
 	if err != nil {

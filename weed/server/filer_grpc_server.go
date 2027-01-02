@@ -547,10 +547,16 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	newEntry.Chunks = chunks
 	// Another filer may have deleted or renamed the directory without this one's
 	// locks, and a mount that asks to skip the parents hears of it later still.
-	// Looked up beside the write, the directory does not hold up the create.
+	// Looked up beside the write, the directory does not hold up the create. But a
+	// filer on the same store can take it away until the entry is stored, and not
+	// see the entry (keepFolderWrittenTo). Then only a look after the write tells.
 	var directoryMissing func() bool
 	if existing == nil && req.SkipCheckParentDirectory {
-		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		if fs.ringPeerSharesStore() {
+			directoryMissing = func() bool { return fs.lookUpDirectoryOf(ctx, fullpath)() }
+		} else {
+			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		}
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var takenAway []*filer.Entry
@@ -681,7 +687,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		stamp, parents = 0, nil
 	}
+	runs := 0
 	attempt := func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(requested.HardLinkId)
+		}
 		release()
 		*newEntry = requested
 		newEntry.Extended = maps.Clone(requested.Extended)
@@ -2311,7 +2321,15 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var refusal error
 	held, releaseReplaced := ctx, func() {}
 	defer func() { releaseReplaced() }()
-	findEntry := fs.filer.FindEntry
+	imported := false
+	findEntry := func(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+		found, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			found, err = fs.filer.FindEntry(ctx, p)
+			imported = err == nil
+		}
+		return found, err
+	}
 	read := func(ctx context.Context) error {
 		var err error
 		refusal = nil
@@ -2417,7 +2435,11 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var newEntry *filer.Entry
 	var stamp int64
 	var unchanged bool
+	runs := 0
 	uncertain, err := fs.runEntryTransaction(ctx, lockPath, func(ctx context.Context) error {
+		if runs++; runs > 1 {
+			fs.filer.NoteLinkConflict(req.Entry.HardLinkId)
+		}
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 		stamp = 0
 		if transactional {
@@ -2443,10 +2465,18 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		stamp = fs.filer.StampEntryCommitTsNs(newEntry)
+		// A link's record is stored before its name. The root, and a remote object whose
+		// import failed, may not be stored yet.
+		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 && lockPath != "/" && !imported {
+			ctx = filer.WithUpdateOnly(ctx)
+		}
 		return fs.filer.UpdateEntry(ctx, entry, newEntry, req.IsFromOtherCluster)
 	})
 	if err == nil {
 		err = refusal
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = status.Errorf(codes.NotFound, "not found %s: %v", fullpath, err)
 	}
 	if err != nil {
 		// A commit with unknown outcome may already reference these manifests.
@@ -2487,7 +2517,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 // entryUpdateAttempts bounds how often an entry update, a routed create or a
 // conditional delete runs its transaction while the store refuses the commit
 // for a concurrent write to the entry.
-const entryUpdateAttempts = 5
+const entryUpdateAttempts = filer.ConflictAttempts
 
 // runEntryTransaction retries known conflicts on capable stores and calls
 // attempt directly elsewhere. On error, uncertain is true if writes from
@@ -2516,7 +2546,7 @@ func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPa
 			return committedMaybe, err
 		}
 		glog.V(0).InfofCtx(ctx, "update %s: running it again (%d of %d) after a concurrent write: %v", path, n+1, entryUpdateAttempts, err)
-		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
+		filer.WaitAfterConflict(n)
 	}
 }
 

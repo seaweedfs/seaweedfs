@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 // countingMaster answers LookupEcVolume with one holder per shard and counts
@@ -41,6 +42,7 @@ type countingMaster struct {
 	partialPort atomic.Int64
 	// holder, when set, is where a full answer places every shard.
 	holder atomic.Pointer[master_pb.Location]
+	shard0 atomic.Pointer[[]*master_pb.Location] // holders of shard 0, if other ones
 }
 
 func partialLocation(port int64) *master_pb.Location {
@@ -83,6 +85,9 @@ func (m *countingMaster) LookupEcVolume(_ context.Context, req *master_pb.Lookup
 			Locations: []*master_pb.Location{holder},
 		})
 	}
+	if holders := m.shard0.Load(); holders != nil {
+		resp.ShardIdLocations[0].Locations = *holders
+	}
 	return resp, nil
 }
 
@@ -98,6 +103,16 @@ func startCountingMaster(t *testing.T) (*countingMaster, pb.ServerAddress) {
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 	return master, pb.NewServerAddressWithGrpcPort("127.0.0.1:1", lis.Addr().(*net.TCPAddr).Port)
+}
+
+// giveMaster has store ask a master, which says that holder has every shard.
+func giveMaster(t *testing.T, store *Store, holder pb.ServerAddress) *countingMaster {
+	t.Helper()
+	master, masterAddr := startCountingMaster(t)
+	master.holder.Store(peerLocation(t, holder))
+	store.MasterFn = func() pb.ServerAddress { return masterAddr }
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	return master
 }
 
 // rewindShardLocationsRefresh ages the cache by d so a test can reach a TTL
@@ -794,5 +809,64 @@ func TestReadOneEcShardIntervalGivesUpOnASilentMaster(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the read still waits for the master")
+	}
+}
+
+// A needle is deleted at the server that has its first shard, for that is the
+// one reads ask. The server the shard moved away from can still have others of
+// the volume, and would take the delete.
+func TestDeleteEcShardNeedleAtTheHolderOfToday(t *testing.T) {
+	master, masterAddr := startCountingMaster(t)
+	store := newTestStore(t, 1)
+	store.MasterFn = func() pb.ServerAddress { return masterAddr }
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	const vid = needle.VolumeId(9)
+	_, n := writeEcVolumeFiles(t, store.Locations[0].Directory, vid)
+	for shardId := range erasure_coding.ShardId(erasure_coding.TotalShardsCount) {
+		if err := store.MountEcShards("", vid, shardId, ""); err != nil {
+			t.Fatalf("mount shard %d: %v", shardId, err)
+		}
+	}
+	ecVolume, _ := store.FindEcVolume(vid)
+
+	former, today := &unreadableEcShardPeer{}, &unreadableEcShardPeer{}
+	seedShardLocations(ecVolume, serveEcShardPeer(t, former))
+	master.holder.Store(peerLocation(t, serveEcShardPeer(t, today)))
+
+	if _, err := store.DeleteEcShardNeedle(ecVolume, &needle.Needle{Id: n.Id}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if former.deletes.Load() != 0 || today.deletes.Load() != 1 {
+		t.Errorf("the former holder got %d deletes, the one of today %d, want 0 and 1", former.deletes.Load(), today.deletes.Load())
+	}
+}
+
+// A master that never answers holds the first of many deletes, not each.
+func TestDeletesOfAnEcVolumeWaitOnceForASilentMaster(t *testing.T) {
+	defer func(d time.Duration) { ecShardLookupTimeout = d }(ecShardLookupTimeout)
+	ecShardLookupTimeout = time.Second
+	master, masterAddr := startCountingMaster(t)
+	silent := make(chan struct{})
+	defer close(silent)
+	master.onLookup = func() { <-silent }
+	store := newTestStore(t, 1)
+	store.MasterFn = func() pb.ServerAddress { return masterAddr }
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	const vid = needle.VolumeId(9)
+	_, ecVolume, n := mountEcShardRange(t, store, vid, 1, 2)
+	holder := &unreadableEcShardPeer{}
+	seedShardLocations(ecVolume, serveEcShardPeer(t, holder))
+	rewindShardLocationsRefresh(ecVolume, 12*time.Second) // too old once marked stale
+
+	for range 5 {
+		if err := store.doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume, n.Id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if holder.deletes.Load() != 5 || master.lookups.Load() != 1 {
+		t.Errorf("the holder got %d deletes, the master %d lookups, want 5 and 1", holder.deletes.Load(), master.lookups.Load())
+	}
+	if err := store.cachedLookupEcShardLocations(ecVolume); err != nil {
+		t.Errorf("a read no longer trusts the map: %v", err)
 	}
 }

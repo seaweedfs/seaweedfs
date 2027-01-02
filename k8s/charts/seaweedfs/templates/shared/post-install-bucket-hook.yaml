@@ -31,6 +31,12 @@
   {{- $createBucketsHook = .Values.s3.createBucketsHook }}
 {{- end }}
 
+{{- /* The buckets go to the filer group of this release. */}}
+{{- $weedShell := "/usr/bin/weed shell" }}
+{{- with .Values.filer.filerGroup }}
+  {{- $weedShell = printf "%s -filerGroup=%s" $weedShell . }}
+{{- end }}
+
 {{- /* Check allInOne mode first */}}
 {{- if .Values.allInOne.enabled }}
   {{- if .Values.allInOne.s3.enabled }}
@@ -40,7 +46,7 @@
     {{- $enableAuth = or .Values.allInOne.s3.enableAuth .Values.s3.enableAuth .Values.filer.s3.enableAuth }}
     {{- $existingConfigSecret = or .Values.allInOne.s3.existingConfigSecret .Values.s3.existingConfigSecret .Values.filer.s3.existingConfigSecret }}
   {{- end }}
-{{- else if .Values.master.enabled }}
+{{- else if or .Values.master.enabled .Values.global.seaweedfs.masterServer }}
   {{- /* Check if embedded (in filer) or standalone S3 gateway is enabled */}}
   {{- if or .Values.filer.s3.enabled .Values.s3.enabled }}
     {{- if .Values.s3.createBuckets }}
@@ -169,25 +175,28 @@ spec:
             wait_for_service "http://${{ $clusterMasterKey }}{{ .Values.allInOne.readinessProbe.httpGet.path }}"
             wait_for_service "http://${{ $clusterFilerKey }}{{ .Values.filer.readinessProbe.httpGet.path }}"
             {{- else }}
+            {{- /* A filer serves only after it reached a master of masterServer, which can be a list. */}}
+            {{- if .Values.master.enabled }}
             wait_for_service "http://${{ $clusterMasterKey }}{{ .Values.master.readinessProbe.httpGet.path }}"
+            {{- end }}
             wait_for_service "http://${{ $clusterFilerKey }}{{ .Values.filer.readinessProbe.httpGet.path }}"
             {{- end }}
             {{- range $createBuckets }}
             {{- $bucketName := .name }}
             {{- $bucketLock := or .lock .objectLock .withLock }}
-            bucket_list=$(/bin/echo 's3.bucket.list' | /usr/bin/weed shell) || { echo "Error listing s3 buckets"; exit 1; }
+            bucket_list=$(/bin/echo 's3.bucket.list' | {{ $weedShell }}) || { echo "Error listing s3 buckets"; exit 1; }
             {{- /* One awk: grep -q exits early, awk takes SIGPIPE, pipefail fails the test. */}}
             if printf '%s\n' "$bucket_list" | awk -v bucket="{{ $bucketName }}" '$1 "" == bucket { found = 1 } END { exit !found }'; then
               echo "Bucket '{{ $bucketName }}' already exists, skipping creation."
             else
               echo "Creating bucket '{{ $bucketName }}'..."
-              /bin/echo 's3.bucket.create --name {{ $bucketName }}{{- if $bucketLock }} --withLock{{- end }}' | /usr/bin/weed shell
+              /bin/echo 's3.bucket.create --name {{ $bucketName }}{{- if $bucketLock }} --withLock{{- end }}' | {{ $weedShell }}
             fi
           {{- end }}
           {{- range $createBuckets }}
           {{- $bucketLock := or .lock .objectLock .withLock }}
           {{- if $bucketLock }}
-            /bin/echo 's3.bucket.lock -name {{ .name }} -enable' | /usr/bin/weed shell
+            /bin/echo 's3.bucket.lock -name {{ .name }} -enable' | {{ $weedShell }}
           {{- end }}
           {{- end }}
           {{- range $createBuckets }}
@@ -211,7 +220,7 @@ spec:
             {{- end }}
           {{- end }}
           {{- if $bucketVersioning }}
-            /bin/echo 's3.bucket.versioning -name {{ .name }} -status {{ $bucketVersioning }}' | /usr/bin/weed shell
+            /bin/echo 's3.bucket.versioning -name {{ .name }} -status {{ $bucketVersioning }}' | {{ $weedShell }}
           {{- end }}
           {{- end }}
           {{- range $createBuckets }}
@@ -219,7 +228,7 @@ spec:
           {{- fail (printf "createBuckets %s: replication must be a quoted three-digit string from 000 to 255 such as \"001\" (use --set-string)" .name) }}
           {{- end }}
           {{- if or .ttl .replication .disk }}
-            /bin/echo 'fs.configure -locationPrefix={{ $bucketsFolder }}/{{ .name }}/{{- with .ttl }} -ttl={{ . }}{{- end }}{{- with .replication }} -replication={{ . }}{{- end }}{{- with .disk }} -disk={{ . }}{{- end }} -apply' | /usr/bin/weed shell
+            /bin/echo 'fs.configure -locationPrefix={{ $bucketsFolder }}/{{ .name }}/{{- with .ttl }} -ttl={{ . }}{{- end }}{{- with .replication }} -replication={{ . }}{{- end }}{{- with .disk }} -disk={{ . }}{{- end }} -apply' | {{ $weedShell }}
           {{- end }}
           {{- end }}
           {{- range $createBuckets }}
@@ -229,7 +238,7 @@ spec:
                 --buckets {{ .name }} \
                 --actions Read \
                 --apply true" |\
-                /usr/bin/weed shell
+                {{ $weedShell }}
           {{- end }}  
           {{- end }}
         {{- if or (and $containerSecurityContext.enabled $containerSecurityContext.readOnlyRootFilesystem) $enableAuth (include "seaweedfs.securityConfigEnabled" .) }}

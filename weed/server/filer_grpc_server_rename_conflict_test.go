@@ -1179,3 +1179,65 @@ func TestStreamRenameFinishesBeforeTheClientReads(t *testing.T) {
 		t.Fatalf("queued chunk deletions = %v while the client does not read, want the replaced file's 2,0b02", got)
 	}
 }
+
+// The transaction of a rename has read all that it moves by the time it deletes the old
+// names, so it does not look each of them up once more. What another filer writes in
+// between is not lost: the commit is refused, and the rename runs again.
+func TestRenameLooksUpNothingThatItHasListed(t *testing.T) {
+	for _, written := range []bool{false, true} {
+		t.Run(fmt.Sprintf("written meanwhile: %v", written), func(t *testing.T) {
+			a, b, store, _ := twoFilersOnOneStore(t)
+			base := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			store.entries["/ckpt/run/f"] = base
+			store.entries["/ckpt/run/sub"] = newDirectoryEntry("/ckpt/run/sub", 102)
+			for i := range 5 {
+				p := fmt.Sprintf("/ckpt/run/sub/f%d", i)
+				store.entries[p] = newFileEntry(p, uint64(200+i))
+			}
+			writing := false
+			var lookedUp []util.FullPath
+			store.afterFind = func(p util.FullPath) {
+				if !writing && strings.HasPrefix(string(p), "/ckpt/run/") {
+					lookedUp = append(lookedUp, p)
+				}
+			}
+			if written {
+				store.afterWrite = func() {
+					store.afterWrite, writing = nil, true
+					if resp, err := b.CreateEntry(context.Background(), flushOfF(t, base, updatedChunk)); err != nil || resp.Error != "" {
+						t.Errorf("write f: %v %v", err, resp)
+					}
+					writing = false
+				}
+			}
+
+			if _, err := a.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/ckpt", OldName: "run", NewDirectory: "/ckpt", NewName: "run2"}); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+
+			if len(lookedUp) > 0 {
+				t.Errorf("looked up after the listing: %v", lookedUp)
+			}
+			wantChunk, wantConflicts := storedChunk, int32(0)
+			if written {
+				wantChunk, wantConflicts = updatedChunk, 1
+			}
+			if conflicts := store.conflicts.Load(); conflicts != wantConflicts {
+				t.Errorf("%d commits were refused, want %d", conflicts, wantConflicts)
+			}
+			checkChunk(t, store.txnRenameStore, "/ckpt/run2/f", wantChunk)
+			moved := 0
+			for p := range store.entries {
+				if strings.HasPrefix(p, "/ckpt/run/") {
+					t.Errorf("%s is still there", p)
+				}
+				if strings.HasPrefix(p, "/ckpt/run2/sub/") {
+					moved++
+				}
+			}
+			if moved != 5 {
+				t.Errorf("run2/sub has %d files, want 5", moved)
+			}
+		})
+	}
+}

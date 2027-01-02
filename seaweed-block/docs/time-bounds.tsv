@@ -361,6 +361,7 @@ core/transport/executor.go	BlockExecutor.walShipperEntryFor	SetWriteDeadline	1	p
 core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	1	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	2	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
+core/transport/replica.go	ReplicaListener.Stop	SetReadDeadline	1	control-timer	FencingRound.Recv; ReplicationPeer.CatchUp; ReplicationPeer.Rebuild; ReplicationPeer.Ship	a time in the past, not a budget: it ends the next read of a connection when the listener stops
 core/transport/replica.go	ReplicaListener.floorAndDrain	time.AfterFunc	1	per-call	FencingRound.Recv; ReplicationPeer.CatchUp; ReplicationPeer.Rebuild; ReplicationPeer.Ship	one drain wait of the replica listener
 core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	1	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds
 core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	2	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds

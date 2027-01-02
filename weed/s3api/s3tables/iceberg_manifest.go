@@ -2,6 +2,8 @@ package s3tables
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"math/big"
 	"time"
 
@@ -86,6 +88,41 @@ func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, d
 		}
 	}
 	return entries, nil
+}
+
+// ManifestFileInfo is what a manifest records about one file, without its
+// partition and column statistics.
+type ManifestFileInfo struct {
+	Status  iceberg.ManifestEntryStatus
+	Content iceberg.ManifestEntryContent
+	Path    string
+	Size    int64
+}
+
+// VisitFiles calls visit for each entry of a manifest, deleted ones included,
+// and holds one entry at a time. It refuses the manifests ReadManifest refuses,
+// but may have called visit before it finds the damage: on an error, discard
+// what visit collected.
+func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) error {
+	if err := r.check(manifest); err != nil {
+		return err
+	}
+	reader, err := iceberg.NewManifestReader(m, bytes.NewReader(manifest))
+	if err != nil {
+		return err
+	}
+	for {
+		entry, err := reader.ReadEntry()
+		if errors.Is(err, io.EOF) {
+			return reader.Close()
+		}
+		if err != nil {
+			reader.Close()
+			return err
+		}
+		file := entry.DataFile()
+		visit(ManifestFileInfo{Status: entry.Status(), Content: file.ContentType(), Path: file.FilePath(), Size: file.FileSizeBytes()})
+	}
 }
 
 // rebuildManifestEntry returns a copy of entry whose DataFile carries the

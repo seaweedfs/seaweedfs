@@ -678,8 +678,9 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		if err != nil {
 			failed = append(failed, err)
 		}
-		launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
-			reconcileResult.Applied+reconcileResult.Deleted > 0)
+		if reconcileResult.Applied+reconcileResult.Deleted > 0 {
+			fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+		}
 	}
 	for _, volumeID := range slices.Sorted(maps.Keys(missing)) {
 		failed = append(failed, fmt.Errorf("volume %s: %w", volumeID, missing[volumeID]))

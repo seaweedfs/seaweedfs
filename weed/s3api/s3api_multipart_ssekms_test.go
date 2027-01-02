@@ -283,7 +283,7 @@ func TestPutToFilerSSEKMSChunksCarryKeyCommitment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := CreateSSEKMSDecryptedReader(bytes.NewReader(nil), key); err != nil {
+		if _, err := CreateSSEKMSDecryptedReader(context.Background(), bytes.NewReader(nil), key); err != nil {
 			t.Errorf("chunk at offset %d: %v", chunk.GetOffset(), err)
 		}
 	}

@@ -530,6 +530,11 @@ func (f *fakeVacuumServer) VacuumVolumeCleanup(ctx context.Context, _ *volume_se
 	return &volume_server_pb.VacuumVolumeCleanupResponse{}, nil
 }
 
+// CopyFile sends an empty index.
+func (f *fakeVacuumServer) CopyFile(*volume_server_pb.CopyFileRequest, volume_server_pb.VolumeServer_CopyFileServer) error {
+	return nil
+}
+
 func (f *fakeVacuumServer) VolumeStatus(ctx context.Context, _ *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
 	if f.hang == "status" {
 		return nil, f.stall(ctx, "status")

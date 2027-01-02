@@ -893,7 +893,7 @@ func (s *Server) lookupMetadataEntry(ctx context.Context, bucketName, tablePath,
 // itself.
 func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) ([]byte, error) {
 	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
-		return repl_util.DecryptContent(s.filerClient, entry.Content, entry)
+		return repl_util.DecryptContent(ctx, s.filerClient, entry.Content, entry)
 	}
 	if size := filer.FileSize(entry); size > maxRepairableManifestSize {
 		return nil, fmt.Errorf("%s is %d bytes, larger than the %d byte repair limit", entry.Name, size, maxRepairableManifestSize)
@@ -912,5 +912,5 @@ func (s *Server) readMetadataEntry(ctx context.Context, entry *filer_pb.Entry) (
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", entry.Name, err)
 	}
-	return repl_util.DecryptContent(s.filerClient, buf.Bytes(), entry)
+	return repl_util.DecryptContent(ctx, s.filerClient, buf.Bytes(), entry)
 }

@@ -68,12 +68,26 @@ func (f *lostBeginFiler) LookupEntry(ctx context.Context, dir, name string) (*fi
 
 // A holder whose
 // background settler ALONE sees a foreign record at a higher generation
-// refuses the NEXT guest write, with no cut and nothing handed to the layer;
+// refuses the NEXT guest write, flush or discard, with no cut and nothing
+// handed to the layer (each on its own volume, so none meets the fence of another);
 // an unknown result alone (the store away) still serves. Both formats.
 func TestBlock12SettlerLossRefusesTheNextGuestWrite(t *testing.T) {
-	for _, named := range []bool{true} { // named only: a volume without a name has no record binding (its lease is its stop)
+	const named = true // a volume without a name has no record binding (its lease is its stop)
+	for _, next := range []struct {
+		name string
+		do   func(context.Context, *StorageBackend) error
+	}{
+		{"write", func(ctx context.Context, b *StorageBackend) error {
+			_, err := b.Write(ctx, 4096, bytes.Repeat([]byte{0x22}, 4096))
+			return err
+		}},
+		{"flush", func(ctx context.Context, b *StorageBackend) error { return b.Sync(ctx) }},
+		{"discard", func(ctx context.Context, b *StorageBackend) error {
+			return b.Discard(ctx, []frontend.ByteRange{{Length: uint64(b.DiscardUnit())}})
+		}},
+	} {
 		for _, away := range []bool{false, true} {
-			name := map[bool]string{false: "unnamed", true: "named"}[named] + map[bool]string{false: ", foreign record", true: ", unknown (control)"}[away]
+			name := map[bool]string{false: "unnamed", true: "named"}[named] + map[bool]string{false: ", foreign record", true: ", unknown (control)"}[away] + ", " + next.name
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -142,8 +156,8 @@ func TestBlock12SettlerLossRefusesTheNextGuestWrite(t *testing.T) {
 					if lost() != nil {
 						t.Fatalf("an unknown result was taken as a loss: %v", lost())
 					}
-					if _, err := backend.Write(ctx, 4096, bytes.Repeat([]byte{0x22}, 4096)); err != nil {
-						t.Fatalf("a guest write while the result is unknown: %v; want it served", err)
+					if err := next.do(ctx, backend); err != nil {
+						t.Fatalf("a guest %s while the result is unknown: %v; want it served", next.name, err)
 					}
 					return
 				}
@@ -159,8 +173,8 @@ func TestBlock12SettlerLossRefusesTheNextGuestWrite(t *testing.T) {
 				if layer.Fenced() {
 					t.Fatal("setup: the layer was fenced by another path; the test would not show the binding's loss reaching the guest")
 				}
-				if _, err := backend.Write(ctx, 4096, bytes.Repeat([]byte{0x22}, 4096)); !errors.Is(err, frontend.ErrStalePrimary) {
-					t.Fatalf("the next guest write after the settler saw a foreign record: %v; want ErrStalePrimary", err)
+				if err := next.do(ctx, backend); !errors.Is(err, frontend.ErrStalePrimary) {
+					t.Fatalf("the next guest %s after the settler saw a foreign record: %v; want ErrStalePrimary", next.name, err)
 				}
 				gate := p.ServingGate("v1")
 				if release, err := gate.Hold(); err == nil || gate.Serves() {

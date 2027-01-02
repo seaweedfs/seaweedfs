@@ -77,7 +77,10 @@ type EcVolume struct {
 	// against a cached location has disproved what the map claims, and the normal
 	// freshness window is far too long to serve from a map known to be wrong.
 	ShardLocationsStale bool
-	ShardLocationsLock  sync.RWMutex
+	// ShardLookupFailedTime is when a delete last got no answer from the master.
+	// The ones after it use the map as it is for a while, and do not each wait.
+	ShardLookupFailedTime time.Time
+	ShardLocationsLock    sync.RWMutex
 	// ShardRelocateLock lets one read at a time look the shards up again after
 	// it found too few; ShardRelocateTime is when the last such lookup started.
 	ShardRelocateLock sync.Mutex
