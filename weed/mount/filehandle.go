@@ -211,9 +211,9 @@ type FileHandle struct {
 	// Changed under the handle's lock.
 	dlmLock atomic.Pointer[cluster.LiveLock]
 
-	// dlmAsk is the open that waits for dlmLock at the filer, if any. Guarded by
-	// the handle's lock.
-	dlmAsk *dlmAsk
+	// dlmAsk is the open that waits for dlmLock at the filer, or reads the entry
+	// after it, if any. Changed under the handle's lock.
+	dlmAsk atomic.Pointer[dlmAsk]
 
 	// remoteInstallMu keeps a remote install from splitting an upload's
 	// append to the entry and its chunk group. An invalidate can

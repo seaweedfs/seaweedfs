@@ -307,3 +307,34 @@ func TestDlmWriteOpensWithoutALockServerFailTogether(t *testing.T) {
 		t.Fatalf("the opens took %v, one after the other", took)
 	}
 }
+
+// The open that gets the lock reads the entry after it, for what the mount that
+// had the lock before wrote. Another open does not go on without that.
+func TestDlmWriteOpenWaitsForTheEntryAfterTheLock(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	lookup := filer.lookupEntry
+	var second chan FileHandleId
+	early := false
+	filer.lookupEntry = func(r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+		if r.Name == "file" && filer.holds("/file") && second == nil {
+			second = openToWrite(t, wfs, inode)
+			select {
+			case openFh := <-second:
+				early = true
+				second <- openFh
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		return lookup(r)
+	}
+	first := mustOpen(t, openToWrite(t, wfs, inode))
+	if second == nil {
+		t.Fatal("the entry was not read after the lock")
+	}
+	wfs.ReleaseHandle(mustOpen(t, second))
+	wfs.ReleaseHandle(first)
+	if early {
+		t.Fatal("the second open went on with the entry from before the lock")
+	}
+}

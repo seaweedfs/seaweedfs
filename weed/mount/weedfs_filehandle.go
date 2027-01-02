@@ -175,7 +175,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// auto-renewal until the file handle is released (close).
 	// Use the filer path as the lock key since inode numbers are
 	// assigned per-mount and differ across mount instances.
-	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock.Load() == nil {
+	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && (fileHandle.dlmLock.Load() == nil || fileHandle.dlmAsk.Load() != nil) {
 		if err := wfs.lockForWriting(ctx, fileHandle, path); err != nil {
 			wfs.ReleaseHandle(openFh)
 			if ctx.Err() != nil {
@@ -208,15 +208,15 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 		askCtx, stop := context.WithCancel(ctx)
 		ask := &dlmAsk{ctx: askCtx, stop: stop, done: make(chan struct{})}
 		fhActiveLock := wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
-		other, held := fh.dlmAsk, fh.dlmLock.Load() != nil
+		other, held := fh.dlmAsk.Load(), fh.dlmLock.Load() != nil
 		if other == nil && !held {
-			fh.dlmAsk = ask
+			fh.dlmAsk.Store(ask)
 		}
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		if other == nil && !held {
 			locked, err := wfs.askForWriting(ctx, ask, fh, path)
 			fhActiveLock = wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
-			fh.dlmAsk = nil
+			fh.dlmAsk.Store(nil)
 			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 			stopped := askCtx.Err() != nil && ctx.Err() == nil
 			if askCtx.Err() == nil {
@@ -290,8 +290,8 @@ func (fh *FileHandle) giveLockLocked(lock *cluster.LiveLock) bool {
 // stopAskingLocked ends the wait at the filer of an open whose handle has got a
 // lock: it would wait for this handle.
 func (fh *FileHandle) stopAskingLocked() {
-	if fh.dlmAsk != nil {
-		fh.dlmAsk.stop()
+	if ask := fh.dlmAsk.Load(); ask != nil {
+		ask.stop()
 	}
 }
 
