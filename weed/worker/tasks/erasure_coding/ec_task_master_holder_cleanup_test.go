@@ -41,6 +41,7 @@ type fakeEcTeardownServer struct {
 	generation int64
 	ratio      [2]uint32 // data and parity shards; not reported if unset
 	infoErr    error
+	infoFails  int // how many calls of VolumeEcShardsInfo fail first
 	onDelete   func()
 	onInfo     func() // after an answer to VolumeEcShardsInfo
 
@@ -104,6 +105,10 @@ func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume
 	if f.infoErr != nil {
 		return nil, f.infoErr
 	}
+	if f.infoFails > 0 {
+		f.infoFails--
+		return nil, fmt.Errorf("no connection")
+	}
 	if len(f.shards) == 0 {
 		return nil, fmt.Errorf("EC volume %d not found", req.VolumeId)
 	}
@@ -161,6 +166,7 @@ type fakeEcLookupMaster struct {
 	mu      sync.Mutex
 	holders []*master_pb.Location
 	err     error
+	fails   int // how many lookups fail first
 	lookups int
 }
 
@@ -170,6 +176,9 @@ func (f *fakeEcLookupMaster) LookupEcVolume(_ context.Context, req *master_pb.Lo
 	f.lookups++
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.lookups <= f.fails {
+		return nil, fmt.Errorf("no connection")
 	}
 	if len(f.holders) == 0 {
 		return &master_pb.LookupEcVolumeResponse{}, fmt.Errorf("ec volume %d not found", req.VolumeId)

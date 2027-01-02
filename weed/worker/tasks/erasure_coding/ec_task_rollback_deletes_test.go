@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -199,6 +200,10 @@ func TestRollbackRepeatsOnlyItsOwnDeletes(t *testing.T) {
 			source.maintenance, source.journal, other.journal = true, nil, nil
 		}, writable: true},
 		{name: "a journal cannot be read", change: func(_, other *fakeEcTeardownServer) { other.journalErr = errors.New("disk error") }, left: [2]int{5, 5}},
+		{name: "a server answers the second query", change: func(_, other *fakeEcTeardownServer) { other.infoFails = 1 },
+			repeated: []uint64{1, 2}, writable: true},
+		{name: "a server answers after the journals were read", change: func(_, other *fakeEcTeardownServer) { other.infoFails = ecShardQueryAttempts },
+			repeated: []uint64{1}, left: [2]int{0, 5}, otherKept: true},
 		{name: "source fails to delete", change: func(source, _ *fakeEcTeardownServer) { source.deleteErr = "disk error" }, left: [2]int{0, 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,4 +229,22 @@ func TestRollbackRepeatsOnlyItsOwnDeletes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Shards can have moved to a server outside the plan, which only the master knows.
+func TestRollbackKeepsShardsThatTheMasterListsLate(t *testing.T) {
+	source, sourceLocation := startFakeEcTeardownServer(t)
+	moved, movedLocation := startFakeEcTeardownServer(t)
+	source.shards, source.generation, source.journal = shardRange(0, 5), ownEncode, []uint64{1}
+	moved.shards, moved.generation, moved.journal = shardRange(5, 10), ownEncode, []uint64{2}
+	master := &fakeEcLookupMaster{holders: []*master_pb.Location{movedLocation}, fails: 1}
+	task := newFakeMasterHolderCleanupTask(sourceLocation, startFakeEcLookupMaster(t, master))
+	task.encodeTsNs = ownEncode
+
+	task.rollbackDistribute(context.Background())
+
+	require.Equal(t, 2, master.lookupCount())
+	require.Len(t, source.repeated, 1)
+	require.False(t, wasCleared(moved), "its journal was not read")
+	require.False(t, wasMarkedWritable(source))
 }
