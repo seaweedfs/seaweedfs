@@ -1311,3 +1311,32 @@ func TestDedupOnSourceOnlyDiskFreesNoSlot(t *testing.T) {
 		}
 	}
 }
+
+// A move within a rack off a source-only disk takes a slot of the rack.
+func TestWithinRackMovesOffSourceOnlyDiskUseRackSlots(t *testing.T) {
+	for name, hosts := range map[string][]string{
+		"spread over nodes":    {"h0", "h1", "h2"},
+		"spread over machines": {"h0", "h1", "h2", "h3", "h3"},
+	} {
+		topo := NewTopology()
+		for i, host := range hosts {
+			free := 5
+			if i == 0 {
+				free = 0
+			}
+			n := topo.AddNode(fmt.Sprintf("n%d", i), "dc1", "dc1:r1", free)
+			n.SetHost(host)
+			n.AddDisk(1, "", free, 0)
+			if i == 0 {
+				n.SetDiskSourceOnly(2)
+				n.AddShards(1, "c", 2, 1<<erasure_coding.TotalShardsCount-1)
+			}
+		}
+		racks := buildRacks(topo.nodes)
+		moves := detectWithinRackImbalance(volKey{collection: "c", vid: 1}, topo.nodes, racks, "", 0.01, 10, 4, nil)
+		want := 5*(len(hosts)-1) - len(moves)
+		if got := racks["dc1:r1"].freeSlots; len(moves) == 0 || got != want {
+			t.Errorf("%s: %d moves leave %d free slots in the rack, want %d", name, len(moves), got, want)
+		}
+	}
+}

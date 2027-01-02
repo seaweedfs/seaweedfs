@@ -1236,6 +1236,7 @@ func withinRackMachineSpread(vk volKey, r *rack, machines map[string][]*Node, di
 		shardsPerMachine[pm.src.host] = removeInt(shardsPerMachine[pm.src.host], pm.shardID)
 		pm.src.freeSlots += freed
 		destNode.freeSlots--
+		r.freeSlots += freed - 1
 	}
 	return moves
 }
@@ -1332,6 +1333,7 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 		nodeShardCount[pm.src.id]--
 		pm.src.freeSlots += freed
 		destNode.freeSlots--
+		r.freeSlots += freed - 1
 	}
 	return moves
 }
