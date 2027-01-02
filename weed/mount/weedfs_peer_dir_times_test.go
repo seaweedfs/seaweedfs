@@ -368,3 +368,27 @@ func TestDirectoryTimesStartWithTheTakeover(t *testing.T) {
 		t.Fatalf("the directory shows mtime %d ctime %d, want the takeover at %d", attr.Mtime, attr.Ctime, started.Unix())
 	}
 }
+
+func TestPeerChangeAfterAnotherFromAClockAhead(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, dir := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		if forgotten {
+			wfs.Forget(dir, 1)
+		}
+		shown := time.Now().Add(time.Hour)
+		wfs.touchDirForPeer(util.FullPath("/dir"), shown.UnixNano())
+		for change := 1; change <= 2; change++ {
+			wfs.touchDirForPeer(util.FullPath("/dir"), time.Now().UnixNano())
+			inode := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, dir, true)
+			attr := dirAttr(t, wfs, inode)
+			if !movedSince(attr, shown.Add(1)) {
+				t.Fatalf("forgotten %v: after change %d the directory shows mtime %d.%09d, want it past %d.%09d", forgotten, change, attr.Mtime, attr.Mtimensec, shown.Unix(), shown.Nanosecond())
+			}
+			shown = time.Unix(int64(attr.Mtime), int64(attr.Mtimensec))
+			if forgotten {
+				wfs.Forget(inode, 1)
+			}
+		}
+	}
+}

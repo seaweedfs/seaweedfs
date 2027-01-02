@@ -961,13 +961,17 @@ func (wfs *WFS) startDirTimes() {
 // inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of
 // the several a directory can have.
 func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	return wfs.inodeMtimeOverlayLocked(inode)
+}
+
+func (wfs *WFS) inodeMtimeOverlayLocked(inode uint64) (t time.Time, ok bool) {
 	// The save first: a failed one keeps its time below before it ends.
 	if wfs.dirTimes != nil {
 		t, ok = wfs.dirTimes.latest(inode)
 	}
-	wfs.dirMtimeMu.Lock()
 	kept, found := wfs.dirMtimeMap[inode]
-	wfs.dirMtimeMu.Unlock()
 	if found && (!ok || kept.After(t)) {
 		t, ok = kept, true
 	}
@@ -1036,6 +1040,19 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 		}
 	}
 	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	// The time shown can be from a clock ahead of this change's.
+	shown := wfs.dirTimesFrom
+	if kept := wfs.peerDirTimes[dirPath]; kept.After(shown) {
+		shown = kept
+	}
+	for _, inode := range inodes {
+		if kept, _ := wfs.inodeMtimeOverlayLocked(inode); kept.After(shown) {
+			shown = kept
+		}
+	}
+	if !now.After(shown) {
+		now = shown.Add(time.Nanosecond)
+	}
 	for _, inode := range inodes {
 		wfs.setDirMtimeLocked(inode, now)
 	}
