@@ -191,6 +191,109 @@ func TestRegisterDecidesOnTheTagsOfTheMetadataFile(t *testing.T) {
 	}
 }
 
+// A Deny on RegisterTable holds for every way to register a table, and for
+// nothing else.
+func TestRegisterFollowsADenyOfRegisterTable(t *testing.T) {
+	const arns = "arn:aws:s3tables:us-east-1:owner:bucket/"
+	deny := func(bucket, resource string) string {
+		return `{"Effect":"Deny","Principal":"*","Action":"s3tables:RegisterTable","Resource":"` + arns + bucket + resource + `"}`
+	}
+	for name, tc := range map[string]struct {
+		identity string
+		bucket   func(bucket string) string
+		want     int
+	}{
+		"no Deny":                  {want: http.StatusOK},
+		"attached policy":          {identity: `,{"Effect":"Deny","Action":"s3tables:RegisterTable","Resource":"*"}`, want: http.StatusForbidden},
+		"bucket policy, bucket":    {bucket: func(bucket string) string { return deny(bucket, "") }, want: http.StatusForbidden},
+		"bucket policy, table":     {bucket: func(bucket string) string { return deny(bucket, "/table/ns/mine") }, want: http.StatusForbidden},
+		"bucket policy, another":   {bucket: func(bucket string) string { return deny(bucket, "/table/ns/other") }, want: http.StatusOK},
+		"attached policy, another": {identity: `,{"Effect":"Deny","Action":"s3tables:RegisterTable","Resource":"` + arns + `other"}`, want: http.StatusOK},
+	} {
+		for operation, op := range map[string]struct {
+			bucket, catalog, target, body string
+			registers                     bool
+		}{
+			"Iceberg register": {rowsTestBucket, "iceberg", "/v1/" + rowsTestBucket + "/namespaces/ns/register",
+				`{"name":"mine","metadata-location":"s3://` + rowsTestBucket + `/ns/files/metadata/v1.metadata.json"}`, true},
+			"RegisterTable": {rowsTestBucket, "tables", "S3Tables.RegisterTable",
+				`{"tableBucketARN":"` + arns + rowsTestBucket + `","namespace":["ns"],"name":"mine","metadataLocation":"s3://` + rowsTestBucket + `/ns/files/metadata/v1.metadata.json"}`, true},
+			"Lance register": {registerTestLanceBucket, "lance", "/v1/table/" + registerTestLanceBucket + "$ns$mine/register", `{"location":"s3://` + registerTestLanceBucket + `/ns/files"}`, true},
+			"CreateTable": {rowsTestBucket, "tables", "S3Tables.CreateTable",
+				`{"tableBucketARN":"` + arns + rowsTestBucket + `","namespace":["ns"],"name":"mine","format":"ICEBERG"}`, false},
+		} {
+			t.Run(name+"/"+operation, func(t *testing.T) {
+				s3a, tables, icebergCatalog, lanceCatalog, fs := startRegisterGateway(t)
+				require.NoError(t, s3a.iam.PutPolicy("limits", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3tables:CreateTable","s3:GetObject"],"Resource":"*"}`+tc.identity+`]}`))
+				require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{
+					Name: "caller", Credentials: []*iam_pb.Credential{{AccessKey: "caller", SecretKey: "caller-secret"}}, PolicyNames: []string{"limits"},
+				}))
+				if tc.bucket != nil {
+					manager := s3tables.NewManager()
+					manager.SetTrusted(true)
+					require.NoError(t, manager.Execute(t.Context(), s3tables.NewManagerClient(fs.Client), "PutTableBucketPolicy", &s3tables.PutTableBucketPolicyRequest{
+						TableBucketARN: arns + op.bucket, ResourcePolicy: `{"Version":"2012-10-17","Statement":[` + tc.bucket(op.bucket) + `]}`,
+					}, nil, "owner"))
+				}
+				router, target := map[string]*mux.Router{"tables": tables, "iceberg": icebergCatalog, "lance": lanceCatalog}[op.catalog], op.target
+				if op.catalog == "tables" {
+					target = "/"
+				}
+				r := httptest.NewRequest(http.MethodPost, "http://localhost:8333"+target, strings.NewReader(op.body))
+				if op.catalog == "tables" {
+					r.Header.Set("X-Amz-Target", op.target)
+				}
+				signRowsRequest(t, r, "caller", strings.NewReader(op.body))
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				want := tc.want
+				if !op.registers {
+					want = http.StatusOK
+				}
+				require.Equal(t, want, w.Code, w.Body.String())
+				if want != http.StatusOK {
+					require.NotContains(t, w.Body.String(), "table-uuid")
+				}
+			})
+		}
+	}
+}
+
+// A session policy that leaves RegisterTable out does not deny it.
+func TestSessionRegistersUnlessDenied(t *testing.T) {
+	const files = "s3://" + rowsTestBucket + "/ns/files/metadata/v1.metadata.json"
+	const create = `{"Effect":"Allow","Action":["s3tables:CreateTable","s3:GetObject"],"Resource":"*"}`
+	for statements, want := range map[string]int{
+		create: http.StatusOK,
+		create + `,{"Effect":"Deny","Action":"s3tables:RegisterTable","Resource":"*"}`: http.StatusForbidden,
+	} {
+		s3a, tables, _, _, fs := startRegisterGateway(t)
+		tableManager := s3tables.NewManager()
+		tableManager.SetTrusted(true)
+		require.NoError(t, tableManager.Execute(t.Context(), s3tables.NewManagerClient(fs.Client), "PutTableBucketPolicy", &s3tables.PutTableBucketPolicyRequest{
+			TableBucketARN: "arn:aws:s3tables:us-east-1:owner:bucket/" + rowsTestBucket,
+			ResourcePolicy: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3tables:CreateTable","Resource":"*"}]}`,
+		}, nil, "owner"))
+		manager := newTestSTSIntegrationManager(t)
+		require.NoError(t, manager.CreatePolicy(t.Context(), "", "all", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+			Effect: "Allow", Action: []string{"s3:*", "s3tables:*"}, Resource: []string{"*"},
+		}}}))
+		require.NoError(t, manager.CreateRole(t.Context(), "", "engineer", &integration.RoleDefinition{RoleName: "engineer", AttachedPolicies: []string{"all"}}))
+		s3a.iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+		session, _, err := NewSTSHandlers(manager.GetSTSService(), s3a.iam).prepareSTSCredentials(t.Context(),
+			"arn:aws:iam::"+defaultAccountID+":role/engineer", "", "job", nil, `{"Version":"2012-10-17","Statement":[`+statements+`]}`, nil)
+		require.NoError(t, err)
+		body := `{"tableBucketARN":"arn:aws:s3tables:us-east-1:owner:bucket/` + rowsTestBucket + `","namespace":["ns"],"name":"mine","metadataLocation":"` + files + `"}`
+		r := httptest.NewRequest(http.MethodPost, "http://localhost:8333/", strings.NewReader(body))
+		r.Header.Set("X-Amz-Target", "S3Tables.RegisterTable")
+		_, err = v4.NewSigner(credentials.NewStaticCredentials(session.AccessKeyId, session.SecretAccessKey, session.SessionToken)).Sign(r, strings.NewReader(body), "s3tables", rowsTestRegion, time.Now())
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		tables.ServeHTTP(w, r)
+		require.Equal(t, want, w.Code, w.Body.String())
+	}
+}
+
 // A new Lance table needs no S3 permission where no files are.
 func TestDeclareWithoutFilesNeedsNoReadPermission(t *testing.T) {
 	s3a, _, _, lanceCatalog, _ := startRegisterGateway(t)
