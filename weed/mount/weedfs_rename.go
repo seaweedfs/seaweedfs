@@ -351,6 +351,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		wfs.moveRenamedLocally(oldPath, newPath, &filer_pb.EventNotification{NewEntry: moved}, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
+		wfs.movePeerDirTime(oldPath, newPath)
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
 	if source.IsDirectory {
@@ -448,6 +449,7 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		}
 		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())
 	}
+	wfs.movePeerDirTimesBelow(oldDir, newDir, below)
 	for _, dir := range append(dirs, oldDir) {
 		wfs.purgeDirectoryCache(dir)
 	}
@@ -498,6 +500,7 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 				return
 			}
 		}
+		wfs.movePeerDirTime(path, removal.RenamedTo)
 		path, replayTsNs = removal.RenamedTo, removal.TsNs
 	}
 }
@@ -1511,6 +1514,7 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}
 	}
+	wfs.movePeerDirTime(oldPath, newPath)
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	// Without the file's inode only the move tells which file was renamed, and
 	// the name can have changed hands since it was looked up. A forgotten inode

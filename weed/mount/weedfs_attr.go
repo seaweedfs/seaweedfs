@@ -2,8 +2,10 @@ package mount
 
 import (
 	"context"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -1007,6 +1009,22 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 func (wfs *WFS) movePeerDirTime(from, to util.FullPath) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
+	wfs.movePeerDirTimeLocked(from, to)
+}
+
+// movePeerDirTimesBelow is for a renamed directory when the events of those
+// below it are lost. The known ones are moved, or left, one by one.
+func (wfs *WFS) movePeerDirTimesBelow(from, to util.FullPath, known map[util.FullPath]pathBelow) {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	for _, path := range slices.Collect(maps.Keys(wfs.peerDirTimes)) {
+		if _, found := known[path]; !found && path.IsUnder(from) {
+			wfs.movePeerDirTimeLocked(path, to+path[len(from):])
+		}
+	}
+}
+
+func (wfs *WFS) movePeerDirTimeLocked(from, to util.FullPath) {
 	if t, found := wfs.peerDirTimes[from]; found {
 		delete(wfs.peerDirTimes, from)
 		keepDirTime(wfs.peerDirTimes, to, t)

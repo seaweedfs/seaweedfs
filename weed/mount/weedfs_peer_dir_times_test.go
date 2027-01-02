@@ -4,11 +4,14 @@ package mount
 
 import (
 	"context"
+	"maps"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -113,6 +116,100 @@ func TestPeerChangeOfForgottenDirectoryFollowsItsRename(t *testing.T) {
 	if attr := dirAttr(t, wfs, again); !movedSince(attr, before) {
 		t.Fatalf("the renamed directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, before.Unix())
 	}
+}
+
+func TestPeerChangeFollowsARenameMadeHere(t *testing.T) {
+	create := &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}
+	for name, tc := range map[string]struct {
+		before func(t *testing.T, wfs *WFS, dir uint64)
+		after  func(t *testing.T, wfs *WFS, dir uint64)
+	}{
+		"held again": {before: func(t *testing.T, wfs *WFS, dir uint64) {
+			wfs.Forget(dir, 1)
+			deliverInDir(t, wfs, peerSignature, create)
+			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, dir, true)
+		}},
+		"forgotten": {before: func(t *testing.T, wfs *WFS, dir uint64) {
+			wfs.Forget(dir, 1)
+			deliverInDir(t, wfs, peerSignature, create)
+		}, after: func(t *testing.T, wfs *WFS, dir uint64) {
+			wfs.inodeToPath.Lookup(util.FullPath("/moved"), 100, true, false, dir, true)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, _, dir := newDirTimesWFS(t)
+			wfs.option.NfsExport = true
+			start := time.Now()
+			if tc.before != nil {
+				tc.before(t, wfs, dir)
+			}
+			renamedHere(t, wfs, "/dir", "/moved", dir, true)
+			if tc.after != nil {
+				tc.after(t, wfs, dir)
+			}
+			moved, found := wfs.inodeToPath.GetInode("/moved")
+			if !found {
+				t.Fatal("the directory is not at its new name")
+			}
+			if attr := dirAttr(t, wfs, moved); !movedSince(attr, start) {
+				t.Fatalf("the renamed directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, start.Unix())
+			}
+		})
+	}
+}
+
+func checkPeerDirTimes(t *testing.T, wfs *WFS, want map[util.FullPath]time.Time) {
+	t.Helper()
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if !maps.EqualFunc(wfs.peerDirTimes, want, time.Time.Equal) {
+		t.Fatalf("times kept by path: %v, want %v", wfs.peerDirTimes, want)
+	}
+}
+
+func TestPeerChangeFollowsARenameWhoseAnswerWasLost(t *testing.T) {
+	wfs, _, _ := newLostDirRename(t, 2)
+	at := time.Now()
+	wfs.peerDirTimes = map[util.FullPath]time.Time{"/tmp": at, "/tmp/sub": at, "/tmp/forgotten": at, "/tmp2": at}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the first attempt moved the directory", code)
+	}
+	checkPeerDirTimes(t, wfs, map[util.FullPath]time.Time{"/final": at, "/final/sub": at, "/final/forgotten": at, "/tmp2": at})
+}
+
+// Another client renames the directory again before the replay.
+func TestPeerChangeFollowsALaterRenameAfterALostAnswer(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameDir("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
+	wireLostRenameView(t, wfs, nil, source)
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			elsewhere := lostRenameDir("elsewhere", lostRenameInode)
+			elsewhere.CommitTsNs = 6000
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+				OldEntry: lostRenameDir("final", lostRenameInode), NewEntry: elsewhere, NewParentPath: "/", Signatures: []int32{peerSignature},
+			}}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's rename: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+	at := time.Now()
+	wfs.peerDirTimes = map[util.FullPath]time.Time{"/tmp": at}
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the move landed", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	checkPeerDirTimes(t, wfs, map[util.FullPath]time.Time{"/elsewhere": at})
 }
 
 // The directory's stored times can be from a filer whose clock is ahead.
