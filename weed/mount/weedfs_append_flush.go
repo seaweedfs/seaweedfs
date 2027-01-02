@@ -172,7 +172,7 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 // appendsTo reports whether what fh has not published yet can go out as an append
 // through the filer to base: its own base, or the file that joinCreatedFile found.
 func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
-	if wfs.option.WritebackCache || fh.dlmLock != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
+	if wfs.option.WritebackCache || fh.dlmLock.Load() != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
 		return false
 	}
 	// The filer appends to chunks only: not to inline content nor to a file

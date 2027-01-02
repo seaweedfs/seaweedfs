@@ -929,7 +929,7 @@ func TestAppendOpenUnderDlmTakesHandleLock(t *testing.T) {
 	if opened != fh {
 		t.Fatal("the open did not attach to the file's handle")
 	}
-	if fh.dlmLock == nil {
+	if fh.dlmLock.Load() == nil {
 		t.Fatal("O_APPEND open under -dlm took no handle lock")
 	}
 	flushAppendHandle(wfs, fh)

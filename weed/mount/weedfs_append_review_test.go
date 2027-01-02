@@ -114,7 +114,7 @@ func TestAppendOpenUnderDlmWithUnreadableCapabilitiesTakesHandleLock(t *testing.
 		t.Fatalf("open = %v, want OK", st)
 	}
 	defer wfs.ReleaseHandle(fh.fh)
-	if fh.dlmLock == nil {
+	if fh.dlmLock.Load() == nil {
 		t.Fatal("O_APPEND open with the filer's capabilities unreadable took no handle lock")
 	}
 }

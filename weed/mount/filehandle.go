@@ -208,7 +208,12 @@ type FileHandle struct {
 	// dlmLock holds the distributed lock for cross-mount write coordination.
 	// Non-nil only when -dlm is enabled and the file was opened for writing.
 	// Acquired in AcquireHandle, released in ReleaseHandle.
-	dlmLock *cluster.LiveLock
+	// Changed under the handle's lock.
+	dlmLock atomic.Pointer[cluster.LiveLock]
+
+	// dlmAsk is the open that waits for dlmLock at the filer, if any. Guarded by
+	// the handle's lock.
+	dlmAsk *dlmAsk
 
 	// remoteInstallMu keeps a remote install from splitting an upload's
 	// append to the entry and its chunk group. An invalidate can
@@ -1039,9 +1044,8 @@ func (fh *FileHandle) ReleaseHandle() {
 
 	// Release distributed lock before cleaning up, so other mounts can
 	// proceed as soon as this handle is done flushing.
-	if fh.dlmLock != nil {
-		fh.dlmLock.Stop()
-		fh.dlmLock = nil
+	if lock := fh.dlmLock.Swap(nil); lock != nil {
+		lock.Stop()
 		glog.V(1).Infof("DLM lock released for inode %d", fh.inode)
 	}
 

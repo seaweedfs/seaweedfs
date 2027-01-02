@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -174,12 +175,8 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// auto-renewal until the file handle is released (close).
 	// Use the filer path as the lock key since inode numbers are
 	// assigned per-mount and differ across mount instances.
-	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil {
-		owner := fmt.Sprintf("mount-%d", wfs.signature)
-		lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx,
-			string(path), owner, lock_manager.LiveLockTTL, 0,
-		)
-		if err != nil {
+	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock.Load() == nil {
+		if err := wfs.lockForWriting(ctx, fileHandle, path); err != nil {
 			wfs.ReleaseHandle(openFh)
 			if ctx.Err() != nil {
 				// interrupted while another mount holds the file
@@ -190,15 +187,105 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			glog.Warningf("create lock %s: %v", path, err)
 			return nil, 0, fuse.Status(syscall.EAGAIN)
 		}
-		fileHandle.dlmLock = lock
-		glog.V(1).Infof("DLM lock acquired for %s", path)
-		// The previous holder's flush may not have reached the local cache,
-		// and the lock orders this writer after it: take the filer's entry.
-		if entry, version, err := wfs.lookupFilerEntry(ctx, path); err == nil {
-			fileHandle.installAckedEntry(entry, version.tsNs, version.signature)
-		}
 	}
 	return fileHandle, openFh, fuse.OK
+}
+
+// dlmAsk is an open that waits at the filer for the lock of its handle.
+type dlmAsk struct {
+	ctx  context.Context
+	stop context.CancelFunc // ends ctx: the handle has got a lock
+	done chan struct{}      // closed when the open waits no more
+}
+
+// lockForWriting returns when fh holds the distributed lock on path, which all
+// write opens of the file on this mount share. One of them at a time asks the
+// filer: it refuses a second one while the first has the lock, and the lock is
+// let go at the last close, which does not come before the second open is done.
+func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.FullPath) error {
+	for {
+		askCtx, stop := context.WithCancel(ctx)
+		ask := &dlmAsk{ctx: askCtx, stop: stop, done: make(chan struct{})}
+		fhActiveLock := wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
+		other, held := fh.dlmAsk, fh.dlmLock.Load() != nil
+		if other == nil && !held {
+			fh.dlmAsk = ask
+		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		if other == nil && !held {
+			locked, err := wfs.askForWriting(ctx, ask, fh, path)
+			fhActiveLock = wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
+			fh.dlmAsk = nil
+			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+			close(ask.done)
+			stopped := askCtx.Err() != nil && ctx.Err() == nil
+			stop()
+			if locked || !stopped {
+				return err
+			}
+			continue // the handle has got a lock, and may have lost it again
+		}
+		stop()
+		if other == nil {
+			return nil
+		}
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// askForWriting takes the lock on path for fh from the filer. It reports whether
+// fh has got one, this or another.
+func (wfs *WFS) askForWriting(ctx context.Context, ask *dlmAsk, fh *FileHandle, path util.FullPath) (locked bool, err error) {
+	owner := fmt.Sprintf("mount-%d", wfs.signature)
+	lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ask.ctx, string(path), owner, lock_manager.LiveLockTTL, 0)
+	if err != nil {
+		return false, err
+	}
+	if !wfs.giveLock(fh, lock) {
+		lock.Stop()
+		return true, nil
+	}
+	glog.V(1).Infof("DLM lock acquired for %s", path)
+	// The previous holder's flush may not have reached the local cache,
+	// and the lock orders this writer after it: take the filer's entry.
+	if entry, version, err := wfs.lookupFilerEntry(ctx, path); err == nil {
+		fh.installAckedEntry(entry, version.tsNs, version.signature)
+	}
+	return true, nil
+}
+
+// giveLock makes lock the distributed lock of fh, unless it holds one. It does not
+// wait for the handle before that is settled: a rename that takes the handle's lock
+// along to the new path has the handle, and can be asking for the one given here.
+func (wfs *WFS) giveLock(fh *FileHandle, lock *cluster.LiveLock) bool {
+	if !fh.dlmLock.CompareAndSwap(nil, lock) {
+		return false
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("giveLock", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	fh.stopAskingLocked()
+	return true
+}
+
+// giveLockLocked is giveLock for a caller that holds the handle's lock.
+func (fh *FileHandle) giveLockLocked(lock *cluster.LiveLock) bool {
+	if !fh.dlmLock.CompareAndSwap(nil, lock) {
+		return false
+	}
+	fh.stopAskingLocked()
+	return true
+}
+
+// stopAskingLocked ends the wait at the filer of an open whose handle has got a
+// lock: it would wait for this handle.
+func (fh *FileHandle) stopAskingLocked() {
+	if fh.dlmAsk != nil {
+		fh.dlmAsk.stop()
+	}
 }
 
 // admitsOpen checks an open by the file fh has, or by entry without a handle.

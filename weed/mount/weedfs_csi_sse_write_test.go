@@ -716,12 +716,12 @@ func TestCSISSEUnlinkGivesUpNameLease(t *testing.T) {
 	w, _, _, fh, _ := newSSEHandle(t)
 	// A create of the name waits for this lease while holding the path lock
 	// a write that passed its unlinked check before the unlink waits for.
-	fh.dlmLock = cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0]).
-		StartLongLivedLock(string(fh.FullPath()), "old handle", nil, time.Second)
+	fh.dlmLock.Store(cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0]).
+		StartLongLivedLock(string(fh.FullPath()), "old handle", nil, time.Second))
 	if code := w.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "stage"); code != fuse.OK {
 		t.Fatalf("Unlink = %v", code)
 	}
-	if fh.dlmLock != nil {
+	if fh.dlmLock.Load() != nil {
 		t.Fatal("the unlinked handle kept the name's lease")
 	}
 }
