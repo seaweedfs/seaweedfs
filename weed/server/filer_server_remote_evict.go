@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -262,6 +263,33 @@ func (fs *FilerServer) reclaimRemoteCacheSpace(ctx context.Context, bytesNeeded 
 		glog.V(0).InfofCtx(ctx, "remote cache eviction freed %d bytes", freed)
 	}
 	fs.flushAndVacuumRemoteCacheVolumes(ctx)
+}
+
+// checkRemoteObjectFits refuses to cache an object that is larger than the free
+// space of the cluster: the fill would use that up before it fails. Objects of
+// one chunk, and any object while the master has no numbers, are left to the
+// assigns.
+func (fs *FilerServer) checkRemoteObjectFits(ctx context.Context, entry *filer.Entry, replication string) error {
+	size := uint64(entry.Remote.RemoteSize)
+	if size <= maxRemoteCacheChunkSize {
+		return nil
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, remoteCacheMasterRpcTime)
+	defer cancel()
+	space, err := fs.Statistics(rpcCtx, &filer_pb.StatisticsRequest{Replication: replication})
+	if err != nil {
+		glog.V(1).InfofCtx(ctx, "free space for caching %s: %v", entry.FullPath, err)
+		return nil
+	}
+	total := space.LogicalTotalSize
+	free := total - min(total, space.LogicalUsedSize)
+	if total == 0 || size <= free {
+		return nil
+	}
+	if fs.option.RemoteCacheEvictThreshold > 0 && size <= total {
+		go fs.reclaimRemoteCacheSpace(fs.evictCtx(), int64(size-free), nil)
+	}
+	return fmt.Errorf("not caching %s: it has %d bytes, and the cluster has room for %d", entry.FullPath, size, free)
 }
 
 func isRemoteCacheCapacityError(err error) bool {

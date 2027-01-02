@@ -36,6 +36,14 @@ type remoteCacheMaster struct {
 	volume   pb.ServerAddress
 	grpcPort int
 	diskType atomic.Value // of the last assign
+	space    atomic.Pointer[master_pb.StatisticsResponse]
+}
+
+func (m *remoteCacheMaster) Statistics(ctx context.Context, req *master_pb.StatisticsRequest) (*master_pb.StatisticsResponse, error) {
+	if space := m.space.Load(); space != nil {
+		return space, nil
+	}
+	return m.reuseManifestMaster.Statistics(ctx, req)
 }
 
 func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
@@ -371,6 +379,45 @@ func TestCacheRemoteObjectStopsAtAFailedChunk(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "no space left")
 		require.LessOrEqual(t, len(volume.sent), 2, "one can be waiting for its turn")
+	}
+}
+
+// An object that cannot fit is refused before anything of it is stored.
+func TestCacheRemoteObjectLargerThanTheFreeSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		remoteSize int64
+		space      *master_pb.StatisticsResponse
+		refused    bool
+	}{
+		{name: "over the free space", remoteSize: 10<<30 + 1, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30, LogicalUsedSize: 90 << 30}, refused: true},
+		{name: "any size a remote reports", remoteSize: math.MaxInt64, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30}, refused: true},
+		{name: "a full cluster", remoteSize: 1 << 30, space: &master_pb.StatisticsResponse{LogicalTotalSize: 10 << 30, LogicalUsedSize: 11 << 30}, refused: true},
+		{name: "within the free space", remoteSize: 10 << 30, space: &master_pb.StatisticsResponse{LogicalTotalSize: 100 << 30, LogicalUsedSize: 90 << 30}},
+		{name: "one chunk", remoteSize: maxRemoteCacheChunkSize, space: &master_pb.StatisticsResponse{LogicalTotalSize: 10 << 30, LogicalUsedSize: 10 << 30}},
+		{name: "a master without logical sizes", remoteSize: 1 << 30, space: &master_pb.StatisticsResponse{TotalSize: 1, UsedSize: 1}},
+		{name: "a master that does not answer", remoteSize: 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, _ := newRemoteMountTestServer(t)
+			volume := &remoteCacheVolumeRanges{sizes: make(map[int64]int64)}
+			startRemoteCacheCluster(t, fs, volume).space.Store(tc.space)
+
+			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			obj.Remote.RemoteSize = tc.remoteSize
+			store.entries[string(obj.FullPath)] = obj
+
+			resp, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: "/buckets/b", Name: "obj.bin",
+			})
+			if tc.refused {
+				require.ErrorContains(t, err, "not caching")
+				require.Empty(t, volume.sizes)
+				return
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, resp.GetEntry().GetChunks())
+		})
 	}
 }
 
