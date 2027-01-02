@@ -2,10 +2,10 @@ package weed_server
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -33,12 +33,12 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 
 	// The file's updates go to its write owner, whose store has them first.
 	if req.IsMoved {
+		if err := fs.awaitLinkSource(ctx, oldPath, req.OldCommitTsNs); err != nil {
+			return nil, err
+		}
 		if err := fs.awaitForwarderEvents(ctx, entryRouteKey(oldPath), func() bool {
 			return fs.lacksEntry(ctx, util.FullPath(req.NewDirectory)) || fs.lacksEntry(ctx, oldPath) || !fs.lacksEntry(ctx, newPath)
 		}); err != nil {
-			return nil, err
-		}
-		if err := fs.awaitLinkSource(ctx, oldPath, req.OldCommitTsNs); err != nil {
 			return nil, err
 		}
 	} else {
@@ -142,41 +142,29 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
 }
 
-// awaitLinkSource waits until the file at path is here as it was committed at
-// commitTsNs on the filer that passed its link on. Plain creates and updates stay
-// on the filer that gets them: linked from an older copy, the file would lose the
-// last write everywhere. Once all changes of the other filers have arrived, what
-// is here is newer, or the file is gone.
+// awaitLinkSource is checkForwardedWrite for a link, which waits here until the file
+// is as it was committed at commitTsNs on the filer that passed the link on. Plain
+// creates and updates stay on the filer that gets them: linked from an older copy,
+// the file would lose the last write everywhere. Once every other filer has brought
+// its changes up to then, what is here is newer, or the file is gone.
 func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, commitTsNs int64) error {
-	arrivedHere := func() bool {
-		stored, err := fs.filer.Store.FindEntry(ctx, path)
-		return err == nil && stored.CommitTsNs >= commitTsNs
+	if err := fs.checkForwardedWrite(ctx, entryRouteKey(path)); err != nil {
+		return err
 	}
-	if commitTsNs == 0 || fs.filer.MetaAggregator == nil || arrivedHere() {
+	ma := fs.filer.MetaAggregator
+	if commitTsNs == 0 || ma == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
-	defer cancel()
-	peersArrived := make(chan error, 1)
-	go func() { peersArrived <- fs.awaitPeerEvents(ctx) }()
-	poll := time.NewTicker(ownerEventsPollInterval)
-	defer poll.Stop()
-	var unknown error
-	for {
-		select {
-		case unknown = <-peersArrived:
-			if unknown == nil {
-				return nil
-			}
-			peersArrived = nil // the change may still arrive
-		case <-poll.C:
-			if arrivedHere() {
-				return nil
-			}
-		case <-ctx.Done():
-			return status.Errorf(codes.Unavailable, "link %s: its last change has not arrived: %v", path, cmp.Or(unknown, ctx.Err()))
+	if !waitFor(ctx, ownerEventsCatchUpCap, func() bool {
+		if stored, err := fs.filer.Store.FindEntry(ctx, path); err == nil && stored.CommitTsNs >= commitTsNs {
+			return true
 		}
+		through := ma.RemoteLowWatermarkTsNs()
+		return through >= commitTsNs && through != math.MaxInt64 // no other filer is known yet
+	}) {
+		return status.Errorf(codes.Unavailable, "link %s: its last change has not arrived", path)
 	}
+	return nil
 }
 
 // awaitLinkEvents waits until this filer has replayed a link that owner made: with
