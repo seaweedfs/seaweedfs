@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -185,6 +186,29 @@ func newQueueForTest(t *testing.T, cfg *config) *Queue {
 		t.Fatalf("initialize() error = %v", err)
 	}
 	return q
+}
+
+// newEventServer counts the webhook events it receives. Other requests are not
+// counted: a client of another test can still dial a port that was reused.
+func newEventServer(t *testing.T, status int, delay time.Duration) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	hits := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event struct {
+			Key       string `json:"key"`
+			EventType string `json:"event_type"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.Key == "" || event.EventType == "" {
+			t.Logf("not a webhook event: %s %s from %s, user agent %q", r.Method, r.URL, r.RemoteAddr, r.UserAgent())
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		hits.Add(1)
+		time.Sleep(delay)
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(server.Close)
+	return server, hits
 }
 
 func closeQueueForTest(q *Queue) {
@@ -372,12 +396,7 @@ func TestQueueNoDuplicateWebhooks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			callCount := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCount++
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
+			server, hits := newEventServer(t, http.StatusOK, 0)
 
 			cfg := &config{
 				endpoint:          server.URL,
@@ -409,8 +428,8 @@ func TestQueueNoDuplicateWebhooks(t *testing.T) {
 			// Wait for message processing
 			time.Sleep(500 * time.Millisecond)
 
-			if callCount != tt.expected {
-				t.Errorf("Expected %d webhook call(s), got %d with %d workers", tt.expected, callCount, tt.nWorkers)
+			if got := int(hits.Load()); got != tt.expected {
+				t.Errorf("Expected %d webhook call(s), got %d with %d workers", tt.expected, got, tt.nWorkers)
 			}
 		})
 	}
@@ -646,17 +665,8 @@ func (m *mapConfig) GetStringMap(key string) map[string]interface{} {
 }
 
 func TestNamedTargets(t *testing.T) {
-	var hitsA, hitsB atomic.Int32
-	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitsA.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer serverA.Close()
-	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitsB.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer serverB.Close()
+	serverA, hitsA := newEventServer(t, http.StatusOK, 0)
+	serverB, hitsB := newEventServer(t, http.StatusOK, 0)
 
 	cfg := &mapConfig{values: map[string]interface{}{
 		"notification.webhook": map[string]interface{}{
@@ -730,13 +740,7 @@ func TestNamedTargets(t *testing.T) {
 }
 
 func TestQueueBurstKeepsPendingEvents(t *testing.T) {
-	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		time.Sleep(20 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
+	server, hits := newEventServer(t, http.StatusOK, 20*time.Millisecond)
 
 	cfg := &config{
 		endpoint:          server.URL,
@@ -771,17 +775,8 @@ func TestQueueBurstKeepsPendingEvents(t *testing.T) {
 // not starve the targets after it: the event reaches a healthy endpoint
 // while the slow one is still out of pending slots.
 func TestSaturatedTargetDoesNotStarveOthers(t *testing.T) {
-	var hitsA, hitsB atomic.Int32
-	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitsA.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer serverA.Close()
-	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitsB.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer serverB.Close()
+	serverA, hitsA := newEventServer(t, http.StatusOK, 0)
+	serverB, hitsB := newEventServer(t, http.StatusOK, 0)
 
 	newTestTarget := func(name, endpoint string) *target {
 		tgt, err := newTarget(name, &config{
@@ -875,12 +870,7 @@ func TestBuildTargetsDisabledFlat(t *testing.T) {
 // dead-lettered — the poison middleware has to sit outside the retry chain
 // or it swallows the first error and retries never run.
 func TestQueueRetriesBeforeDeadLetter(t *testing.T) {
-	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
+	server, hits := newEventServer(t, http.StatusInternalServerError, 0)
 
 	cfg := &config{
 		endpoint:          server.URL,
