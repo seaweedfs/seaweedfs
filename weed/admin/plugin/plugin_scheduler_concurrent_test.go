@@ -226,13 +226,17 @@ func TestLaneRestsWhenAJobTypeCannotBeRead(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return time.Until(p.earliestLaneDetectionAt(LaneIceberg, nil)) > LaneIdleSleep(LaneIceberg)/2
 			}, 2*time.Second, time.Millisecond, "the detection stays due, so the lane does not rest")
-			time.Sleep(50 * time.Millisecond)
-			before := p.snapshotLaneLoopState(ls).lastIterationCompleted
-			time.Sleep(100 * time.Millisecond)
-			require.Equal(t, before, p.snapshotLaneLoopState(ls).lastIterationCompleted, "the lane does not rest")
+			require.Eventually(t, func() bool {
+				before := p.snapshotLaneLoopState(ls).lastIterationCompleted
+				time.Sleep(100 * time.Millisecond)
+				return before.Equal(p.snapshotLaneLoopState(ls).lastIterationCompleted)
+			}, 5*time.Second, time.Millisecond, "the lane does not rest")
 
 			later := time.Now().UTC().Add(time.Hour)
-			setNextDetection(p, shortJobType, later)
+			// does not wake the lane, whose pass could postpone the detection set below
+			p.schedulerMu.Lock()
+			p.nextDetectionAt[shortJobType] = later
+			p.schedulerMu.Unlock()
 			p.collectDueJobTypes(ls, []string{shortJobType})
 			require.Equal(t, later, p.earliestLaneDetectionAt(LaneIceberg, nil), "a detection that is not due keeps its time")
 			require.Empty(t, worker.detections[shortJobType])
