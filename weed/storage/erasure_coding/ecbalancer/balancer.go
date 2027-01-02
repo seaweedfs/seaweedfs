@@ -1763,7 +1763,7 @@ func reserveShard(node *Node, vk volKey, shardID int, diskID uint32) {
 }
 
 // releaseShard removes a shard of the volume from a node's model and returns the
-// slots this frees for other shards: none when it was on a source-only disk.
+// slots this frees for other shards: one per copy that was not on a source-only disk.
 func releaseShard(node *Node, vk volKey, shardID int) (freed int) {
 	info, ok := node.shards[vk]
 	if !ok {
@@ -1774,7 +1774,7 @@ func releaseShard(node *Node, vk volKey, shardID int) (freed int) {
 		if bits.Has(sid) {
 			info.diskShardBits[diskID] = bits.Clear(sid)
 			if !node.sourceOnly[diskID] {
-				freed = 1
+				freed++
 			}
 			if d, ok := node.disks[diskID]; ok {
 				d.shardCount--
@@ -1796,34 +1796,21 @@ func applyMovesToTopology(moves []*move, racks map[string]*rack) {
 	for _, m := range moves {
 		sid := erasure_coding.ShardId(m.shardID)
 		vk := volKey{collection: m.collection, vid: m.volumeID}
-		dedup := m.source.id == m.target.id
-		freed := 1
 
-		if srcInfo, ok := m.source.shards[vk]; ok {
-			srcInfo.shardBits = srcInfo.shardBits.Clear(sid)
-			for diskID := range srcInfo.diskShardBits {
-				if !srcInfo.diskShardBits[diskID].Has(sid) {
-					continue
-				}
-				srcInfo.diskShardBits[diskID] = srcInfo.diskShardBits[diskID].Clear(sid)
-				if dedup {
-					if m.source.sourceOnly[diskID] {
-						freed = 0
-					}
-					if d, ok := m.source.disks[diskID]; ok {
-						d.shardCount--
-						d.freeSlots++
-					}
-				}
-			}
-		}
-
-		if dedup {
+		if m.source.id == m.target.id {
+			freed := releaseShard(m.source, vk, m.shardID)
 			m.source.freeSlots += freed
 			if r, ok := racks[m.source.rack]; ok {
 				r.freeSlots += freed
 			}
 			continue
+		}
+
+		if srcInfo, ok := m.source.shards[vk]; ok {
+			srcInfo.shardBits = srcInfo.shardBits.Clear(sid)
+			for diskID, bits := range srcInfo.diskShardBits {
+				srcInfo.diskShardBits[diskID] = bits.Clear(sid)
+			}
 		}
 
 		dstInfo, ok := m.target.shards[vk]

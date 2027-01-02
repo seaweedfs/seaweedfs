@@ -1286,28 +1286,35 @@ func TestGlobalRelievesAFullNodeOnASharedMachine(t *testing.T) {
 	}
 }
 
-// Deleting a duplicate on a source-only disk makes no room on the node.
-func TestDedupOnSourceOnlyDiskFreesNoSlot(t *testing.T) {
-	for _, sourceOnly := range []bool{false, true} {
+// Deleting a duplicate makes room on the node for each copy that was not on a
+// source-only disk.
+func TestDedupFreesSlotsOfReceivingDisksOnly(t *testing.T) {
+	for name, tc := range map[string]struct {
+		disks, sourceOnly []uint32
+		want              int
+	}{
+		"receiving disk":                 {disks: []uint32{1}, want: 1},
+		"two receiving disks":            {disks: []uint32{1, 2}, want: 2},
+		"source-only disk":               {sourceOnly: []uint32{3}, want: 0},
+		"receiving and source-only disk": {disks: []uint32{1}, sourceOnly: []uint32{3}, want: 1},
+	} {
 		topo := NewTopology()
 		for _, id := range []string{"a", "b"} {
 			n := topo.AddNode(id, "dc1", "dc1:r1", 0)
-			if sourceOnly {
-				n.SetDiskSourceOnly(1)
-			} else {
-				n.AddDisk(1, "", 0, 1)
+			for _, d := range tc.disks {
+				n.AddDisk(d, "", 0, 1)
+				n.AddShards(1, "c", d, 1)
 			}
-			n.AddShards(1, "c", 1, 1)
+			for _, d := range tc.sourceOnly {
+				n.SetDiskSourceOnly(d)
+				n.AddShards(1, "c", d, 1)
+			}
 		}
 		racks := buildRacks(topo.nodes)
 		moves := detectDuplicateShards(volKey{collection: "c", vid: 1}, topo.nodes, erasure_coding.TotalShardsCount)
 		applyMovesToTopology(moves, racks)
-		want := 1
-		if sourceOnly {
-			want = 0
-		}
-		if got := topo.nodes["a"].freeSlots + topo.nodes["b"].freeSlots; len(moves) != 1 || got != want || racks["dc1:r1"].freeSlots != want {
-			t.Errorf("source only %v: %d deletions free %d slots on the nodes and %d in the rack, want %d", sourceOnly, len(moves), got, racks["dc1:r1"].freeSlots, want)
+		if got := topo.nodes["a"].freeSlots + topo.nodes["b"].freeSlots; len(moves) != 1 || got != tc.want || racks["dc1:r1"].freeSlots != tc.want {
+			t.Errorf("%s: %d deletions free %d slots on the nodes and %d in the rack, want %d", name, len(moves), got, racks["dc1:r1"].freeSlots, tc.want)
 		}
 	}
 }
