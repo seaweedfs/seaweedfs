@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -314,5 +316,168 @@ func TestRootTimesTellChangesWithinASecondApart(t *testing.T) {
 	time.Sleep(2 * time.Millisecond)
 	if second := dirAttr(t, wfs, 1); !movedSince(second, time.Unix(int64(first.Mtime), int64(first.Mtimensec)+1)) {
 		t.Fatalf("the root shows mtime %d.%09d, then %d.%09d", first.Mtime, first.Mtimensec, second.Mtime, second.Mtimensec)
+	}
+}
+
+// A file added while no mount ran, or just before, has no event here. An NFS
+// client that has the listing from before must still find other times.
+func TestDirectoryTimesAreNotFromBeforeTheMountStarted(t *testing.T) {
+	wfs, fake, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	started := time.Now()
+	wfs.dirTimesFrom = started
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, started) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want the start at %d", attr.Mtime, attr.Ctime, started.Unix())
+	}
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Mode = dir, fuse.FATTR_MODE, 0o700
+	if status := wfs.SetAttr(nil, in, &fuse.AttrOut{}); status != fuse.OK {
+		t.Fatalf("chmod: %v", status)
+	}
+	if stored, _ := storedDir(fake); stored.Attributes.Mtime != 100 {
+		t.Fatalf("the chmod saved mtime %d, want the 100 of the last change", stored.Attributes.Mtime)
+	}
+	if attr := dirAttr(t, wfs, dir); time.Unix(int64(attr.Ctime), int64(attr.Ctimensec)).Before(started) {
+		t.Fatalf("after the chmod the directory shows ctime %d", attr.Ctime)
+	}
+
+	before := dirAttr(t, wfs, dir)
+	deliverInDir(t, wfs, peerSignature, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)})
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, time.Unix(int64(before.Ctime), int64(before.Ctimensec)+1)) {
+		t.Fatalf("the directory shows mtime %d ctime %d after another client's change", attr.Mtime, attr.Ctime)
+	}
+}
+
+func TestOwnChangeMovesPastTheStartOfTheMount(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	wfs.dirTimesFrom = time.Now().Add(time.Hour) // the clock was set back since
+	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, wfs.dirTimesFrom.Add(1)) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want it past %d", attr.Mtime, attr.Ctime, wfs.dirTimesFrom.Unix())
+	}
+}
+
+// With a monotonic clock reading, a time after the clock was set back compares
+// as later than one it shows before.
+func TestDirectoryTimesCompareByTheWallClock(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	wfs.option.WritebackCache = true
+	check := func(what string, at time.Time) {
+		t.Helper()
+		if at.IsZero() || at != at.Round(0) {
+			t.Errorf("%s is %v, want a time without a monotonic reading", what, at)
+		}
+	}
+	wfs.touchDirForPeer(util.FullPath("/dir"), 0)
+	check("a peer's change", wfs.dirMtimeMap[dir])
+	clear(wfs.dirMtimeMap)
+	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+	check("an own change", wfs.dirMtimeMap[dir])
+	wfs.startDirTimes()
+	check("the start of the mount", wfs.dirTimesFrom)
+}
+
+// The process that takes a mount over serves it before its background tasks start.
+func TestDirectoryTimesStartWithTheTakeover(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	started := time.Now()
+	wfs.importOverlays(&handoverImport{identity: &hpb.Identity{}})
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, started) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want the takeover at %d", attr.Mtime, attr.Ctime, started.Unix())
+	}
+}
+
+func TestPeerChangeAfterAnotherFromAClockAhead(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, dir := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		if forgotten {
+			wfs.Forget(dir, 1)
+		}
+		shown := time.Now().Add(time.Hour)
+		wfs.touchDirForPeer(util.FullPath("/dir"), shown.UnixNano())
+		for change := 1; change <= 2; change++ {
+			wfs.touchDirForPeer(util.FullPath("/dir"), time.Now().UnixNano())
+			inode := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, dir, true)
+			attr := dirAttr(t, wfs, inode)
+			if !movedSince(attr, shown.Add(1)) {
+				t.Fatalf("forgotten %v: after change %d the directory shows mtime %d.%09d, want it past %d.%09d", forgotten, change, attr.Mtime, attr.Mtimensec, shown.Unix(), shown.Nanosecond())
+			}
+			shown = time.Unix(int64(attr.Mtime), int64(attr.Mtimensec))
+			if forgotten {
+				wfs.Forget(inode, 1)
+			}
+		}
+	}
+}
+
+// The late event comes between noteDirRename and MovePath, while the new name
+// is still that of the directory the rename replaces.
+func TestLatePeerChangeWhileItsDirectoryReplacesAnother(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	from, to := util.FullPath("/dir"), util.FullPath("/replaced")
+	wfs.inodeToPath.Lookup(to, 100, true, false, 0, true)
+	start := time.Now()
+	wfs.noteDirRename(from, to, start.UnixNano())
+	wfs.touchDirForPeer(from, start.UnixNano()-1)
+	wfs.movePeerDirTime(from, to)
+	wfs.inodeToPath.MovePath(from, to, dir)
+	if at, moved := wfs.dirMtimeOverlay(dir); !moved || at.Before(start) {
+		t.Fatalf("the renamed directory shows a change at %v, want one since %v", at, start)
+	}
+}
+
+// As above, when the renamed directory shows a time from a clock ahead already.
+func TestLatePeerChangeWhileARenameMovesATimeFromAClockAhead(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, dir := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		if forgotten {
+			wfs.Forget(dir, 1)
+		}
+		from, to := util.FullPath("/dir"), util.FullPath("/moved")
+		shown := time.Now().Add(time.Hour)
+		wfs.touchDirForPeer(from, shown.UnixNano())
+		renamedAt := time.Now().UnixNano()
+		wfs.noteDirRename(from, to, renamedAt)
+		wfs.touchDirForPeer(from, renamedAt-1)
+		wfs.movePeerDirTime(from, to)
+		wfs.inodeToPath.MovePath(from, to, dir)
+		inode := wfs.inodeToPath.Lookup(to, 100, true, false, dir, true)
+		if at, _ := wfs.dirMtimeOverlay(inode); !at.After(shown) {
+			t.Fatalf("forgotten %v: the renamed directory shows a change at %v, want it past %v", forgotten, at, shown)
+		}
+	}
+}
+
+// More directories changed than there is room for their times.
+func TestPeerChangesShowAfterTheirTimesAreDropped(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, _ := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		wfs.startDirTimes()
+		shown := wfs.dirTimesFrom
+		paths := make([]util.FullPath, dirMtimeMapMaxSize+1)
+		for i := range paths {
+			paths[i] = util.FullPath(fmt.Sprintf("/changed%d", i))
+			if !forgotten {
+				wfs.inodeToPath.Lookup(paths[i], 100, true, false, 0, true)
+			}
+			wfs.touchDirForPeer(paths[i], 0)
+		}
+		if kept := len(wfs.dirMtimeMap) + len(wfs.peerDirTimes); kept > dirMtimeMapMaxSize {
+			t.Fatalf("forgotten %v: %d times kept, want at most %d", forgotten, kept, dirMtimeMapMaxSize)
+		}
+		for _, path := range paths {
+			inode := wfs.inodeToPath.Lookup(path, 100, true, false, 0, true)
+			if at, _ := wfs.shownDirTime(inode); !at.After(shown) {
+				t.Fatalf("forgotten %v: %s shows %v after its change, the same as before", forgotten, path, at)
+			}
+		}
 	}
 }
