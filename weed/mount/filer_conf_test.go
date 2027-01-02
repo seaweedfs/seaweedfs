@@ -32,8 +32,7 @@ func TestIsFilerConfUpdateEventMatchesRenameTarget(t *testing.T) {
 const (
 	wormFilerConf     = `{"version":2,"locations":[{"locationPrefix":"/worm/","worm":true}]}`
 	readOnlyFilerConf = `{"version":2,"locations":[{"locationPrefix":"/ro/","readOnly":true}]}`
-	// What a later release writes once it adds a rule field: ProtoToText
-	// emits every field, so the field is there whether a rule uses it or not.
+	// What a later release writes once a rule uses a field that it has added.
 	laterReleaseFilerConf = `{"version":2,"locations":[{"locationPrefix":"/worm/","worm":false,"aFieldAddedLater":false}]}`
 )
 

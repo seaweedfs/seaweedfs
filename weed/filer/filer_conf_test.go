@@ -237,6 +237,17 @@ func TestFsyncSurvivesRoundTrip(t *testing.T) {
 	assert.True(t, reloaded.MatchStorageRule("/buckets/b/other/x").GetFsync())
 }
 
+// An earlier version refuses the whole file for a field that it does not know, so
+// a rule names only what it sets.
+func TestFilerConfNamesOnlyTheFieldsThatAreSet(t *testing.T) {
+	fc := NewFilerConf()
+	assert.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/", Collection: "b", Worm: proto.Bool(false)}))
+
+	var buf bytes.Buffer
+	assert.NoError(t, fc.ToText(&buf))
+	assert.JSONEq(t, `{"version": 2, "locations": [{"locationPrefix": "/buckets/b/", "collection": "b", "worm": false}]}`, buf.String())
+}
+
 // TestClonePathConf verifies that ClonePathConf copies all exported fields.
 // Uses reflection to automatically detect new fields added to the protobuf,
 // ensuring the test fails if ClonePathConf is not updated for new fields.
