@@ -10,7 +10,9 @@ in and builds the module.
 
 Why DKMS: an out-of-tree `.ko` must match the running kernel's vermagic. DKMS
 ships the module *source* and rebuilds it on install and on every kernel
-upgrade.
+upgrade. An install or upgrade of the package builds it for every installed kernel
+that has headers. If the build for the running kernel fails, the deb install fails;
+rpm only prints a warning and returns 0.
 
 ## Layout
 
@@ -57,7 +59,7 @@ the version from the tag, builds and signs the packages (module source, daemon, 
 precompiled modules for some kernels) and the node images
 `ghcr.io/seaweedfs/seaweedfs-vfs`, and publishes them as a release of this
 repository. Nothing is published unless everything was built. Started by hand, it
-only builds.
+only builds, as version 99.0.0.
 
 Keep the `seaweed-vfs/` in the tag: a tag without a slash releases the servers.
 
@@ -74,7 +76,7 @@ Or from packages:
 
 ```bash
 apt install ./seaweedfs-vfs-dkms_0.1.2_all.deb ./seaweedfs-vfs_0.1.2_amd64.deb
-#   dkms builds + installs seaweedvfs.ko against the running kernel
+#   dkms builds + installs seaweedvfs.ko for every installed kernel that has headers
 mkdir -p /mnt/seaweed
 mount -t seaweedvfs 10.0.0.1:18888 /mnt/seaweed     # helper starts seaweed-vfs@10.0.0.1:18888
 #   or persistently:
@@ -88,6 +90,10 @@ CPU arch.
 Prereqs on the box (declared as package deps): `dkms`, `make`, `gcc`, the
 **kernel headers for the running kernel** (`linux-headers-$(uname -r)` /
 `kernel-devel`), and `psmisc` (for the mount helper's `fuser`).
+
+To go back to 0.2.13 or older with rpm, remove `seaweedfs-vfs-dkms` and then
+install the older package. A downgrade in place leaves the newer version in DKMS
+without its source, and no module of the older one.
 
 ## Source of the module
 

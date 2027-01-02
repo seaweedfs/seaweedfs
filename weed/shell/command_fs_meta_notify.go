@@ -58,7 +58,7 @@ func (c *commandFsMetaNotify) Do(args []string, commandEnv *CommandEnv, writer i
 	// the callback runs on several directories at once
 	var dirCount, fileCount, failedCount atomic.Int64
 
-	err = filer_pb.TraverseBfs(context.Background(), commandEnv, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+	err = filer_pb.TraverseBfs(context.Background(), filer_pb.TraverseWorkers, commandEnv, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
 		if string(parentPath.Child(entry.Name)) == filer.NotificationWebhooksConfPath {
 			return nil

@@ -610,7 +610,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 		return nil
 	}
 	return fs.withTimeoutContext(func(ctx context.Context) error {
-		return filer_pb.TraverseBfs(ctx, fs, util.FullPath(absPath), func(dir util.FullPath, entry *filer_pb.Entry) error {
+		return filer_pb.TraverseBfs(ctx, filer_pb.TraverseWorkers, fs, util.FullPath(absPath), func(dir util.FullPath, entry *filer_pb.Entry) error {
 			if child := string(dir.Child(entry.Name)); strings.Contains(absTarget+child, `\`) {
 				return check(child, entry.IsDirectory)
 			}

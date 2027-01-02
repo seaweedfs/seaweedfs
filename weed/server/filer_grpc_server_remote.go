@@ -167,6 +167,9 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	}
 	// The entry never expires, and with chunks listed nothing fetches them again.
 	so.TtlSeconds = 0
+	if err := fs.checkRemoteObjectFits(ctx, entry, so.Replication, storageConf, remoteLocation); err != nil {
+		return nil, fs.convergeOnRemote(ctx, lockPath, entry, storageConf, remoteLocation, err)
+	}
 	assignRequest, altRequest := so.ToAssignRequests(1)
 
 	// adaptive chunk size: target ~32 chunks per file to balance
@@ -348,18 +351,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			fs.notePendingRemoteCacheVids(fileIds)
 			go fs.reclaimRemoteCacheSpace(fs.evictCtx(), entry.Remote.RemoteSize, nil)
 		}
-		if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
-			switch followErr := fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); {
-			case followErr == nil:
-				return nil, errRemoteEntryFollowed
-			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound), errors.Is(followErr, filer_pb.ErrNotFound):
-				err = followErr // deleted by now, or overwritten for good
-			default:
-				err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
-			}
-		}
-		fs.pruneEntryMissingFromRemote(ctx, lockPath, entry, err)
-		return nil, err
+		return nil, fs.convergeOnRemote(ctx, lockPath, entry, storageConf, remoteLocation, err)
 	}
 
 	chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so, false), fs.filer.DeleteChunksNotRecursive, chunks)
@@ -500,6 +492,23 @@ func IsPermanentCacheError(err error) bool {
 		return false
 	}
 	return true
+}
+
+// convergeOnRemote has the entry at p follow a replaced remote object, or go with
+// a deleted one, and returns the error of the fill that failed with err.
+func (fs *FilerServer) convergeOnRemote(ctx context.Context, p util.FullPath, fetched *filer.Entry, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation, err error) error {
+	if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
+		switch followErr := fs.followRemoteObject(ctx, p, fetched, storageConf, remoteLocation); {
+		case followErr == nil:
+			return errRemoteEntryFollowed
+		case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound), errors.Is(followErr, filer_pb.ErrNotFound):
+			err = followErr // deleted by now, or overwritten for good
+		default:
+			err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
+		}
+	}
+	fs.pruneEntryMissingFromRemote(ctx, p, fetched, err)
+	return err
 }
 
 // followRemoteObject has the entry at p describe the object that the remote has

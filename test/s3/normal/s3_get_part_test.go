@@ -158,6 +158,13 @@ func TestS3GetPart(t *testing.T) {
 		assert.Equal(t, string(part2[n-4:]), string(body))
 	})
 
+	t.Run("completed upload ignores a malformed range", func(t *testing.T) {
+		resp, body := getPart(t, cluster, admin, bucket, key, uploadID, 2, http.Header{"Range": {"bytes=-"}})
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		assert.Empty(t, resp.Header.Get("Content-Range"))
+		assert.Equal(t, string(part2), string(body))
+	})
+
 	t.Run("completed upload has no such part", func(t *testing.T) {
 		resp, body := getPart(t, cluster, admin, bucket, key, uploadID, 3, nil)
 		require.Equal(t, http.StatusNotFound, resp.StatusCode)

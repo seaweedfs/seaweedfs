@@ -148,7 +148,7 @@ func (c *commandVolumeFsck) Help() string {
 	the filer group that the shell was started with are checked.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
-	that (the SQL stores and etcd do). Other stores are walked directory by
+	that (the SQL stores, etcd and TiKV do). Other stores are walked directory by
 	directory, and then the metadata log tells what changed in the meantime. So a
 	file renamed while the filer is being read is still counted either way, and
 	its chunks are not mistaken for orphans.

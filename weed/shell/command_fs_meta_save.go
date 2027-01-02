@@ -480,7 +480,7 @@ func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, 
 
 	defer cancel()
 	systemLogChildPrefix := filer.SystemLogDir + "/"
-	err := filer_pb.TraverseBfs(ctx, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+	err := filer_pb.TraverseBfs(ctx, filer_pb.TraverseWorkers, filerClient, util.FullPath(path), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 
 		if skipSystemLog {
 			parent := string(parentPath)

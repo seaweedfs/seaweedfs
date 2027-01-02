@@ -34,15 +34,22 @@ type decodingVolumeServer struct {
 	exposed  bool // shards were unmounted while it took some
 	purged   bool
 
+	noShards      bool // none on its disks either
 	failMounts    bool
 	failJournal   bool
 	failUnmounts  int // how many unmounts fail, after taking the shards down
 	volumeDeleted bool
 }
 
-func (s *decodingVolumeServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+func (s *decodingVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.noShards || s.purged {
+		return nil
+	}
+	if req.Ext == ".ecx" {
+		return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: make([]byte, req.StopOffset)})
+	}
 	if s.failJournal {
 		return status.Error(codes.Unavailable, "no journal")
 	}
@@ -62,6 +69,12 @@ func (s *decodingVolumeServer) VolumeEcShardsToVolume(context.Context, *volume_s
 
 func (s *decodingVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	return &volume_server_pb.VolumeMountResponse{}, nil
+}
+
+func (s *decodingVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.readonly}, nil
 }
 
 func (s *decodingVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {

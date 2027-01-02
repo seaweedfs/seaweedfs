@@ -45,6 +45,10 @@ func (s3a *S3ApiServer) GetPartHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, _, ok := requestedByteRange(r.Header.Get("Range"), 0); !ok {
+		r.Header.Del("Range")
+	}
+
 	uploadID := query.Get("uploadId")
 	if s3a.checkUploadId(object, uploadID) != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchUpload)

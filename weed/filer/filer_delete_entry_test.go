@@ -414,6 +414,79 @@ func TestRecursiveDeletePagesPastNameNotUTF8(t *testing.T) {
 	}
 }
 
+// lookupStore counts the lookups of /d/f in and outside of transactions, and the
+// transactions that have not ended.
+type lookupStore struct {
+	*versionedStore
+	inside, outside, open int
+}
+
+func (s *lookupStore) IsolatesTransactions() bool { return true }
+
+func (s *lookupStore) BeginTransaction(ctx context.Context) (context.Context, error) {
+	s.open++
+	return s.versionedStore.BeginTransaction(ctx)
+}
+
+func (s *lookupStore) CommitTransaction(ctx context.Context) error {
+	s.open--
+	return s.versionedStore.CommitTransaction(ctx)
+}
+
+func (s *lookupStore) RollbackTransaction(ctx context.Context) error {
+	s.open--
+	return s.versionedStore.RollbackTransaction(ctx)
+}
+
+func (s *lookupStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p == "/d/f" && s.txn(ctx) != nil {
+		s.inside++
+	} else if p == "/d/f" {
+		s.outside++
+	}
+	return s.versionedStore.FindEntry(ctx, p)
+}
+
+// On a store that refuses conflicting commits, a delete looks a file up once, in the
+// transaction that deletes it. A folder is looked up once too, and what is not there again
+// outside of it.
+func TestDeleteLooksAFileUpOnce(t *testing.T) {
+	file := &Entry{FullPath: "/d/f", Attr: Attr{Mode: 0644, Mtime: time.Unix(1700000000, 0)}}
+	later := file.ShallowClone()
+	later.Mtime = time.Unix(1700000100, 0)
+	for _, tc := range []struct {
+		name            string
+		stored          *Entry
+		inside, outside int
+		left            bool
+	}{
+		{"a file", file, 1, 0, false},
+		{"a file that is newer than the delete", later, 1, 0, true},
+		{"a folder", &Entry{FullPath: "/d/f", Attr: Attr{Mode: os.ModeDir | 0755}}, 1, 0, false},
+		{"nothing", nil, 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newTestFilerWithStubStore(t)
+			store := &lookupStore{versionedStore: newVersionedStore()}
+			f.Store = NewFilerStoreWrapper(store)
+			if tc.stored != nil {
+				require.NoError(t, f.Store.InsertEntry(context.Background(), tc.stored))
+			}
+			store.inside, store.outside = 0, 0
+
+			err := f.DeleteEntryMetaAndData(context.Background(), "/d/f", false, false, true, false, nil, time.Unix(1700000050, 0))
+
+			if tc.stored == nil {
+				require.ErrorIs(t, err, filer_pb.ErrNotFound)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.left, store.getEntry("/d/f") != nil)
+			require.Equal(t, []int{tc.inside, tc.outside, 0}, []int{store.inside, store.outside, store.open}, "lookups in the transaction, lookups outside, transactions left open")
+		})
+	}
+}
+
 // brokenFolderStore fails to list or to sweep one folder until it is mended,
 // as a store does that loses its connection for a moment. Like a real store, it
 // sweeps the children of a folder only, not what is below them.

@@ -97,7 +97,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 	defer cancel()
 
 	err := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.TraverseBfs(ctx, &filerClientWrapper{client: client}, util.FullPath(*prefix), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+		return filer_pb.TraverseBfs(ctx, filer_pb.TraverseWorkers, &filerClientWrapper{client: client}, util.FullPath(*prefix), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 			atomic.AddUint64(&dirsScanned, 1)
 			if !entry.IsDirectory {
 				return nil
