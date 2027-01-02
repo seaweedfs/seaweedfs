@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 /** Create a directory
@@ -238,6 +240,9 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		glog.V(1).Infof("remove %s: %v", entryFullPath, err)
 		if filer.IsNonEmptyFolderError(err) {
 			return fuse.Status(syscall.ENOTEMPTY)
+		}
+		if strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) {
+			return fuse.EPERM // it is a write-once object, or one is in it
 		}
 		// The filer answers the delete of a missing entry as done, so the
 		// directory may still be there: not ENOENT, which rm -rf takes for

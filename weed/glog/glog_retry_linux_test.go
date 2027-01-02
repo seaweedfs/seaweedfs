@@ -3,6 +3,7 @@ package glog
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -348,5 +349,36 @@ func TestFatalDumpThatNoFileTakesIsOnStderr(t *testing.T) {
 				t.Errorf("the dump has %d bytes and fits into the buffer", stderr.Len())
 			}
 		})
+	}
+}
+
+// A file that is full within the second it was created in must not be replaced
+// by one of the same name, which empties it.
+func TestRotationKeepsTheLinesOfABusySecond(t *testing.T) {
+	dir := t.TempDir()
+	later := useLogDir(t, dir)
+	defer func(previous uint64) { MaxSize = previous }(MaxSize)
+	MaxSize = 1024
+
+	const lines = 100
+	for i := range lines {
+		Infof("line %d.", i)
+	}
+	got := logFiles(t, dir, "INFO")
+	missing := 0
+	for i := range lines {
+		if !strings.Contains(got, fmt.Sprintf("line %d.", i)) {
+			missing++
+		}
+	}
+	if missing > 0 {
+		t.Errorf("%d of %d lines are not in the log", missing, lines)
+	}
+
+	later(time.Second)
+	Info("the next second")
+	logging.lockAndFlushAll()
+	if names, _ := filepath.Glob(filepath.Join(dir, "*.log.INFO.*")); len(names) != 2 {
+		t.Errorf("the full file was not replaced in the next second: %v", names)
 	}
 }

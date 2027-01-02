@@ -32,6 +32,16 @@ func writeConditionSatisfied(cond *filer_pb.WriteCondition, current *filer.Entry
 	return true
 }
 
+// withConditionKept is for a create whose condition held on the entry at its path. It
+// fails with ErrPreconditionFailed if another filer takes that entry away before the
+// write, unless the condition also holds without an entry.
+func withConditionKept(ctx context.Context, cond *filer_pb.WriteCondition) context.Context {
+	if !conditionIsSet(cond) || writeConditionSatisfied(cond, nil) {
+		return ctx
+	}
+	return filer.WithReplacedRequired(ctx)
+}
+
 // findEntryUnderCondition returns the entry at path, nil if there is none, or
 // ErrPreconditionFailed if it does not meet condition. Without a condition it
 // does not look. The caller holds the path.

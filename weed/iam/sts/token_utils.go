@@ -14,6 +14,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
@@ -234,7 +235,7 @@ func (c *CredentialGenerator) generateTemporaryAccessKeyId(sessionId string) (st
 	// Create a deterministic but unique access key ID based on session
 	hash := sha256.Sum256([]byte("access-key:" + sessionId))
 	// Use ASIA prefix for temporary credentials (STS), not AKIA (permanent IAM keys)
-	return "ASIA" + hex.EncodeToString(hash[:8]), nil // AWS format: ASIA + 16 chars
+	return iam.TemporaryAccessKeyIdPrefix + hex.EncodeToString(hash[:8]), nil // AWS format: ASIA + 16 chars
 }
 
 // generateSecretAccessKey derives the secret access key from the session id

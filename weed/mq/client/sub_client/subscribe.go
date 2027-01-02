@@ -36,66 +36,50 @@ func (sub *TopicSubscriber) startProcessors() {
 
 	for message := range sub.brokerPartitionAssignmentChan {
 		if assigned := message.GetAssignment(); assigned != nil {
+			topicPartition := topic.FromPbPartition(assigned.PartitionAssignment.Partition)
+			if sub.keepProcessing(topicPartition, assigned.PartitionAssignment) {
+				continue
+			}
+
 			wg.Add(1)
 			semaphore <- struct{}{}
-
-			topicPartition := topic.FromPbPartition(assigned.PartitionAssignment.Partition)
 
 			// wait until no covering partition is still in progress
 			sub.waitUntilNoOverlappingPartitionInFlight(topicPartition)
 
 			// start a processors
-			stopChan := make(chan struct{})
-			sub.activeProcessorsLock.Lock()
-			sub.activeProcessors[topicPartition] = &ProcessorState{
-				stopCh: stopChan,
+			processor := &ProcessorState{
+				stopCh: make(chan struct{}),
 			}
+			sub.activeProcessorsLock.Lock()
+			sub.activeProcessors[topicPartition] = processor
 			sub.activeProcessorsLock.Unlock()
 
 			go func(assigned *mq_pb.BrokerPartitionAssignment, topicPartition topic.Partition) {
 				defer func() {
-					sub.activeProcessorsLock.Lock()
-					delete(sub.activeProcessors, topicPartition)
-					sub.activeProcessorsLock.Unlock()
-
 					<-semaphore
 					wg.Done()
 				}()
 				glog.V(0).Infof("subscriber %s/%s assigned partition %+v at %v", sub.ContentConfig.Topic, sub.SubscriberConfig.ConsumerGroup, assigned.Partition, assigned.LeaderBroker)
-				sub.brokerPartitionAssignmentAckChan <- &mq_pb.SubscriberToSubCoordinatorRequest{
-					Message: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignment{
-						AckAssignment: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignmentMessage{
-							Partition: assigned.Partition,
-						},
-					},
-				}
+				sub.ackAssignment(assigned)
 
 				executors := util.NewLimitedConcurrentExecutor(int(sub.SubscriberConfig.SlidingWindowSize))
-				onDataMessageFn := func(m *mq_pb.SubscribeMessageResponse_Data) {
+				onDataMessageFn := func(m *mq_pb.SubscribeMessageResponse_Data, ack func()) {
 					executors.Execute(func() {
 						if sub.OnDataMessageFunc != nil {
 							sub.OnDataMessageFunc(m)
 						}
-						sub.PartitionOffsetChan <- KeyedTimestamp{
-							Key:  m.Data.Key,
-							TsNs: m.Data.TsNs,
-						}
+						ack()
 					})
 				}
 
-				err := sub.onEachPartition(assigned, stopChan, onDataMessageFn)
+				err := sub.onEachPartition(assigned, processor.stopCh, onDataMessageFn)
 				if err != nil {
 					glog.V(0).Infof("subscriber %s/%s partition %+v at %v: %v", sub.ContentConfig.Topic, sub.SubscriberConfig.ConsumerGroup, assigned.Partition, assigned.LeaderBroker, err)
 				} else {
 					glog.V(0).Infof("subscriber %s/%s partition %+v at %v completed", sub.ContentConfig.Topic, sub.SubscriberConfig.ConsumerGroup, assigned.Partition, assigned.LeaderBroker)
 				}
-				sub.brokerPartitionAssignmentAckChan <- &mq_pb.SubscriberToSubCoordinatorRequest{
-					Message: &mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignment{
-						AckUnAssignment: &mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignmentMessage{
-							Partition: assigned.Partition,
-						},
-					},
-				}
+				sub.endProcessing(topicPartition, processor, assigned)
 			}(assigned.PartitionAssignment, topicPartition)
 		}
 		if unAssignment := message.GetUnAssignment(); unAssignment != nil {
@@ -111,6 +95,46 @@ func (sub *TopicSubscriber) startProcessors() {
 
 	wg.Wait()
 
+}
+
+// keepProcessing acks the assignment of a partition that is still processed, which
+// the coordinator sends after a reconnect.
+func (sub *TopicSubscriber) keepProcessing(topicPartition topic.Partition, assigned *mq_pb.BrokerPartitionAssignment) bool {
+	sub.activeProcessorsLock.Lock()
+	defer sub.activeProcessorsLock.Unlock()
+	if _, found := sub.activeProcessors[topicPartition]; !found {
+		return false
+	}
+	sub.ackAssignment(assigned)
+	return true
+}
+
+// endProcessing gives the partition back, unless another processor has it by now.
+// The ack is sent under the lock, so that it stays behind the one of keepProcessing.
+func (sub *TopicSubscriber) endProcessing(topicPartition topic.Partition, processor *ProcessorState, assigned *mq_pb.BrokerPartitionAssignment) {
+	sub.activeProcessorsLock.Lock()
+	defer sub.activeProcessorsLock.Unlock()
+	if current, found := sub.activeProcessors[topicPartition]; found && current != processor {
+		return
+	}
+	delete(sub.activeProcessors, topicPartition)
+	sub.brokerPartitionAssignmentAckChan <- &mq_pb.SubscriberToSubCoordinatorRequest{
+		Message: &mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignment{
+			AckUnAssignment: &mq_pb.SubscriberToSubCoordinatorRequest_AckUnAssignmentMessage{
+				Partition: assigned.Partition,
+			},
+		},
+	}
+}
+
+func (sub *TopicSubscriber) ackAssignment(assigned *mq_pb.BrokerPartitionAssignment) {
+	sub.brokerPartitionAssignmentAckChan <- &mq_pb.SubscriberToSubCoordinatorRequest{
+		Message: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignment{
+			AckAssignment: &mq_pb.SubscriberToSubCoordinatorRequest_AckAssignmentMessage{
+				Partition: assigned.Partition,
+			},
+		},
+	}
 }
 
 func (sub *TopicSubscriber) waitUntilNoOverlappingPartitionInFlight(topicPartition topic.Partition) {

@@ -37,7 +37,7 @@ func (fs *FilerServer) DistributedLock(ctx context.Context, req *filer_pb.LockRe
 	} else if !req.IsMoved && movedTo != "" && movedTo != fs.option.Host {
 		glog.V(3).Infof("FILER LOCK: Forwarding to correct filer - from=%s to=%s", fs.option.Host, movedTo)
 		err = pb.WithFilerClient(false, 0, movedTo, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwardCtx := withCallerAuthContext(ctx)
+			forwardCtx := fs.withCallerAuthContext(ctx)
 			secondResp, err := client.DistributedLock(forwardCtx, &filer_pb.LockRequest{
 				Name:          req.Name,
 				SecondsToLock: req.SecondsToLock,
@@ -101,7 +101,7 @@ func (fs *FilerServer) DistributedUnlock(ctx context.Context, req *filer_pb.Unlo
 		err = mErr
 	} else if !req.IsMoved && movedTo != "" {
 		err = pb.WithFilerClient(false, 0, movedTo, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwardCtx := withCallerAuthContext(ctx)
+			forwardCtx := fs.withCallerAuthContext(ctx)
 			secondResp, err := client.DistributedUnlock(forwardCtx, &filer_pb.UnlockRequest{
 				Name:       req.Name,
 				RenewToken: req.RenewToken,
@@ -133,7 +133,7 @@ func (fs *FilerServer) FindLockOwner(ctx context.Context, req *filer_pb.FindLock
 	}
 	if !req.IsMoved && movedTo != "" {
 		err = pb.WithFilerClient(false, 0, movedTo, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			secondResp, err := client.FindLockOwner(withCallerAuthContext(ctx), &filer_pb.FindLockOwnerRequest{
+			secondResp, err := client.FindLockOwner(fs.withCallerAuthContext(ctx), &filer_pb.FindLockOwnerRequest{
 				Name:    req.Name,
 				IsMoved: true,
 			})

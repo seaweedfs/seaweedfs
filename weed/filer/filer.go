@@ -61,7 +61,25 @@ type DialOptions struct {
 
 // No bucket maps to this collection: bucket names cannot contain "_", and a
 // filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
-const defaultMetaLogCollection = "_meta"
+const DefaultMetaLogCollection = "_meta"
+
+// groupCollection gives each filer group its own collection for the metadata
+// logs, named the way those of its buckets are.
+func groupCollection(filerGroup, collection string) string {
+	if filerGroup == "" || collection == "" {
+		return collection
+	}
+	return filerGroup + "_" + collection
+}
+
+// MetaLogCollectionGroup returns the filer group whose metadata logs are kept in
+// a collection by default, and whether it is such a collection.
+func MetaLogCollectionGroup(collection string) (filerGroup string, ok bool) {
+	if collection == DefaultMetaLogCollection {
+		return "", true
+	}
+	return strings.CutSuffix(collection, "_"+DefaultMetaLogCollection)
+}
 
 type Filer struct {
 	UniqueFilerId       int32
@@ -74,6 +92,14 @@ type Filer struct {
 	// FindBucketOwner returns the filer that owns the bucket of a path, or empty,
 	// and whether this filer has its lease.
 	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
+
+	// ClaimBucketName is called before a bucket is made, and fails with
+	// ErrBucketNameTaken if another filer group has its name.
+	ClaimBucketName func(ctx context.Context, bucket string) error
+	// HoldBucketName is called before a bucket is deleted. release gives the name
+	// back, unless the bucket was made again meanwhile.
+	HoldBucketName func(ctx context.Context, bucket string) (release func(context.Context))
+	knownBuckets   sync.Map // names of buckets that were seen
 
 	// HoldDeletions takes over the deletion of chunks that a bucket had, and
 	// calls DeleteFileIds once no filer can list them any more. False leaves
@@ -225,10 +251,10 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	f.metaLogReplication = replication
 
 	v := util.GetViper()
-	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
+	v.SetDefault("filer.options.metaLog.collection", DefaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
-	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
+	f.metaLogTargetCollection = groupCollection(filerGroup, v.GetString("filer.options.metaLog.collection"))
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
 	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
 	if f.metaLogTargetCollection != "" {
@@ -558,12 +584,13 @@ const storeSignatureSettleTime = time.Second
 // use one id. Those that find none each write their own, and only the last one
 // stays. A filer that went on with another would take its peers for filers with
 // a store of their own, and replay their changes into the store it shares with
-// them. A store with entries got its id before them, and is not waited for.
-func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+// them. A store with entries got its id before them, and is not waited for, unless
+// this filer just set the id or the group of it.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, justSet bool) {
 	if slices.Contains(localStores, store.GetName()) {
 		return
 	}
-	if !isFresh {
+	if !justSet {
 		inUse := false
 		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
 			inUse = true
@@ -782,7 +809,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// of reading the path a second time. An entry a caller fetched is not that:
 	// this cannot tell how its lookup read.
 	oldFromStore := false
+	checkBucket := func(overwrite bool) error { return f.CheckExistingBucket(ctx, entry.FullPath, overwrite) }
 	if oldEntry == nil {
+		checkBucket = f.lookUpExistingBucket(ctx, entry.FullPath)
 		var findErr error
 		// A lazy fetch here would persist outside the transaction and wait on
 		// the lock it holds for a target it just deleted; a non-exclusive
@@ -836,6 +865,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}()
 
+	if err := checkBucket(oldEntry != nil); err != nil {
+		return err
+	}
+
 	if oldEntry == nil {
 		if !skipCreateParentDir {
 			if err := f.checkPathForNewParents(ctx, entry.FullPath); err != nil {
@@ -851,6 +884,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
 
+		if err := f.claimNewBucket(ctx, entry); err != nil {
+			return err
+		}
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s: new entry: %v", entry.FullPath, entry.Name())
 		// A lookup that read the store and found the path empty answers what the
 		// write otherwise reads it for: the hard link the name leaves behind. An
@@ -879,6 +915,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 				// stores, so a failed write would land on all of them rather than on the
 				// one filer whose next write into that folder repairs it.
 				glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) && ctx.Value(storeTransactionKey{}) == nil {
+					// ErrBucketDeleted tells the caller that nothing was stored.
+					return fmt.Errorf("%s was stored while its bucket was deleted", entry.FullPath)
+				}
 				return err
 			}
 		}
@@ -891,6 +931,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if o_excl {
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
+		}
+		updateCtx, sent := ctx, *entry
+		if isPlainFile(oldEntry) && isPlainFile(entry) {
+			updateCtx = WithUpdateOnly(ctx)
 		}
 		// An object landing on a directory (prefix object) replaces the object
 		// data only: the directory keeps its own mode, owner and xattrs. Only
@@ -922,13 +966,24 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.updateEntry(ctx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
+		err := f.updateEntry(updateCtx, oldEntry, entry, isFromOtherCluster, oldFromStore)
+		gone := IsUpdateOnly(updateCtx) && errors.Is(err, filer_pb.ErrNotFound)
+		if err != nil && !gone {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {
 				glog.ErrorfCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			}
 			return fmt.Errorf("update entry %s: %w", entry.FullPath, err)
+		}
+		if gone {
+			f.releaseEntryCommitTsNs(entry.CommitTsNs)
+			stamped = false
+			*entry = sent
+			if again, err := f.CreatesAgain(ctx, oldEntry, entry, o_excl); err != nil || !again {
+				return err
+			}
+			return f.CreateEntry(ctx, entry, nil, o_excl, isFromOtherCluster, signatures, skipCreateParentDir, maxFilenameLength)
 		}
 	}
 
@@ -942,6 +997,33 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
 	return nil
+}
+
+func isPlainFile(entry *Entry) bool {
+	return !entry.IsDirectory() && len(entry.HardLinkId) == 0 && entry.Remote == nil
+}
+
+// CreatesAgain decides about entry, a write over old, if another filer has deleted or
+// renamed that since it was looked up. The chunks of old belong to its new name then, or
+// whoever deleted it sees to them. What has none of them is created, as if it came
+// later. What goes on with some, like an append, is refused. A change of attributes is
+// gone with the file: false, nil.
+func (f *Filer) CreatesAgain(ctx context.Context, old, entry *Entry, exclusive bool) (bool, error) {
+	noteTakenAway(ctx, old)
+	if replacedRequired(ctx) {
+		return false, fmt.Errorf("%s was deleted or renamed after it was checked: %w", entry.FullPath, filer_pb.ErrPreconditionFailed)
+	}
+	if exclusive || !isPlainFile(old) || !isPlainFile(entry) {
+		return true, nil
+	}
+	if chunksEqual(old.GetChunks(), entry.GetChunks()) && bytes.Equal(old.Content, entry.Content) && old.Size() == entry.Size() {
+		return false, nil
+	}
+	goesOn, err := sharesChunks(ctx, f.MasterClient.GetLookupFileIdFunction(), old.GetChunks(), entry.GetChunks(), f.MasterClient)
+	if goesOn || err != nil {
+		return false, fmt.Errorf("%s was deleted or renamed while it was written: %w", entry.FullPath, errors.Join(filer_pb.ErrPreconditionFailed, err))
+	}
+	return true, nil
 }
 
 // ReplaceFileForRename stores a file renamed over an existing file at the
@@ -1077,6 +1159,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// no such existing directory
 	if dirEntry == nil {
+		if util.FullPath(dirPath) == f.bucketAbove(entry.FullPath) {
+			if err := f.CheckExistingBucket(ctx, entry.FullPath, false); err != nil {
+				return err
+			}
+		}
 		if len(entry.FullPath) > maxPathForNewParents {
 			return filer_pb.ErrEntryNameTooLong
 		}
@@ -1130,6 +1217,12 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			// Created since the lookup above: take it as found.
 			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level, isFromOtherCluster)
 		}
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				unlock()
+				return err
+			}
+		}
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
 		unlock()
@@ -1175,6 +1268,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// a mount shows the directory as a regular file.
 		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
 		dirEntry.Attr.SymlinkTarget = ""
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				return err
+			}
+		}
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.

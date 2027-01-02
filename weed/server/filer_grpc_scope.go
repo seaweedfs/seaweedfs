@@ -164,6 +164,21 @@ func (s *filerGrpcScope) verificationKeys() (security.SigningKey, security.Signi
 	return nil, nil
 }
 
+// reissueForPeer is security.ReissueForPeer for what resolve accepts.
+func (s *filerGrpcScope) reissueForPeer(token security.EncodedJwt) security.PeerTokenSigner {
+	key, previous := s.verificationKeys()
+	keys := []security.SigningKey{key, previous}
+	if s.cfg.adminKeys != nil {
+		adminKey, previousAdminKey := s.cfg.adminKeys()
+		keys = append(keys, adminKey, previousAdminKey)
+	}
+	leeway := time.Duration(0)
+	if s.cfg.leeway != nil && s.cfg.leeway() > 0 {
+		leeway = s.cfg.leeway()
+	}
+	return security.ReissueForPeer(token, leeway, keys...)
+}
+
 func (s *filerGrpcScope) proven(sc *scope, chunkAuth map[string]string, fid, collection string) bool {
 	raw := chunkAuth[fid]
 	if raw == "" {
@@ -558,14 +573,16 @@ func (s *filerGrpcScope) checkPosixLock(ctx context.Context, sc *scope, m string
 			}
 		}
 		id, decErr := hex.DecodeString(strings.TrimPrefix(rest, "hl:"))
-		if decErr != nil || len(id) == 0 {
+		if decErr != nil || !filer.IsHardLinkId(id) {
 			return sc.deny(m, fmt.Sprintf("lock on hard link %q: malformed id", rest))
 		}
 		value, kvErr := s.backend.scopeKvGet(ctx, id)
 		if kvErr != nil {
 			return sc.deny(m, fmt.Sprintf("hard link registry unavailable: %v", kvErr))
 		}
-		if len(value) == 0 {
+		// stores keep entries under the same kind of keys
+		var record filer.Entry
+		if len(value) == 0 || record.DecodeAttributesAndChunks(value) != nil || !bytes.Equal(record.HardLinkId, id) {
 			return sc.deny(m, fmt.Sprintf("lock on hard link %q: no such link", rest))
 		}
 		return nil
@@ -725,6 +742,9 @@ func (s *filerGrpcScope) unaryScoped(ctx context.Context, sc *scope, req any, ha
 		return handler(ctx, req)
 
 	case *filer_pb.AtomicRenameEntryRequest:
+		if conditionIsSet(r.GetSourceCondition()) {
+			return nil, sc.deny("AtomicRenameEntry", "a condition on the source is not allowed")
+		}
 		if err := s.checkRename(ctx, sc, "AtomicRenameEntry", r.GetOldDirectory(), r.GetOldName(), r.GetNewDirectory(), r.GetNewName()); err != nil {
 			return nil, err
 		}

@@ -597,6 +597,12 @@ func (v *Volume) CheckDeletable() error {
 }
 
 func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
+	return v.syncDeleteAppendedBy(n, 0, fsync)
+}
+
+// syncDeleteAppendedBy keeps a needle appended after appendedByNs, unless that
+// is zero. With fsync it syncs in any case, so it also settles earlier deletes.
+func (v *Volume) syncDeleteAppendedBy(n *needle.Needle, appendedByNs uint64, fsync bool) (Size, error) {
 	// glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n).String())
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
@@ -610,10 +616,20 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	}
 
 	if v.nm == nil {
-		return 0, nil
+		return 0, v.noIndexError()
 	}
 
+	keep := false
+	if appendedByNs > 0 {
+		var err error
+		if keep, err = v.isAppendedAfter(n.Id, appendedByNs); err != nil {
+			return 0, err
+		}
+	}
 	if !fsync {
+		if keep {
+			return 0, nil
+		}
 		return v.doDeleteRequest(n)
 	}
 
@@ -622,7 +638,13 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 		return 0, fmt.Errorf("cannot read current volume position: %v", statErr)
 	}
 	before := v.lastAppendAtNs
-	size, offset, tombstoned, err := v.appendDeleteRequest(n)
+	var size Size
+	var offset uint64
+	var tombstoned bool
+	var err error
+	if !keep {
+		size, offset, tombstoned, err = v.appendDeleteRequest(n)
+	}
 	if err != nil {
 		return size, err
 	}
@@ -678,6 +700,29 @@ func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
 	return Size(size), err
 }
 
+// isAppendedAfter reports whether the live needle was appended after ns, or may
+// have been: a version before 3 records no append time. The caller holds the
+// write lock.
+func (v *Volume) isAppendedAfter(id NeedleId, ns uint64) (bool, error) {
+	nv, ok, err := v.lookup(id)
+	if err != nil || !ok || nv.Size.IsDeleted() {
+		return false, err
+	}
+	if v.Version() < needle.Version3 {
+		return true, nil
+	}
+	n := new(needle.Needle)
+	offset := nv.Offset.ToActualOffset()
+	err = n.ReadNeedleMeta(v.DataBackend, offset, nv.Size, v.Version())
+	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
+		err = n.ReadNeedleMeta(v.DataBackend, offset+int64(MaxPossibleVolumeSize), nv.Size, v.Version())
+	}
+	if err != nil {
+		return false, fmt.Errorf("read append time of needle %s: %w", id, err)
+	}
+	return n.AppendAtNs > ns, nil
+}
+
 func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {
 	glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n))
 	before := v.lastAppendAtNs
@@ -703,6 +748,7 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 	size = nv.Size
 	if !v.HasRemoteFile() {
 		n.Data = nil
+		n.Checksum = needle.TombstoneChecksum
 		n.UpdateAppendAtNs(v.lastAppendAtNs)
 		offset, _, _, err = n.Append(v.DataBackend, v.Version())
 		v.checkReadWriteError(err)

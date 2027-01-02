@@ -3,12 +3,14 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -69,6 +71,24 @@ func TestResolveAssignStorageOptionFallsBackToFilerDiskDefault(t *testing.T) {
 
 	if got, want := so.DiskType, "hdd"; got != want {
 		t.Fatalf("disk type = %q, want %q", got, want)
+	}
+}
+
+// What the filer stores on its own, the content of a remote object or the chunk
+// manifest of an entry, goes to its -disk like an upload.
+func TestFilerDiskDefaultIsForWhatTheFilerStoresItself(t *testing.T) {
+	fs := newAssignTestServer(filer.NewFilerConf(), "ssd")
+
+	cached, err := fs.detectStorageOption(context.Background(), "/buckets/b", "", "", 0, "", "", "", "")
+	if err != nil {
+		t.Fatalf("detect storage option: %v", err)
+	}
+	manifest, err := fs.applyStorageDefaultsToEntry(context.Background(), &filer.Entry{FullPath: "/dir/file.bin"})
+	if err != nil {
+		t.Fatalf("apply storage defaults: %v", err)
+	}
+	if cached.DiskType != "ssd" || manifest.DiskType != "ssd" {
+		t.Fatalf("disk of a cached object %q, of a manifest %q, want ssd", cached.DiskType, manifest.DiskType)
 	}
 }
 
@@ -292,6 +312,37 @@ func TestResolveAssignStorageOptionKeepsScopedCallerInPathCollection(t *testing.
 	so, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: path, Collection: "other"})
 	if err != nil || so.Collection != "other" {
 		t.Fatalf("unscoped assign: so=%+v err=%v, want collection other", so, err)
+	}
+}
+
+// The estimate of a token that is bound to a path is at most what an upload there takes.
+func TestAssignEstimateOfScopedCaller(t *testing.T) {
+	const mib = 1 << 20
+	fs := newAssignTestServer(filer.NewFilerConf(), "hdd")
+	scoped := withScopeKeepOnly(context.Background())
+	for _, tc := range []struct {
+		ctx          context.Context
+		maxMB        int
+		count        int32
+		size         uint64
+		wantN, wantB uint64
+	}{
+		{scoped, 4, 1, 2 * mib, 1, 2 * mib},
+		{scoped, 4, 1, 1 << 62, 1, 4 * mib},
+		{scoped, 0, 1, 1 << 62, 1, 4 * mib},
+		{scoped, 512, 3, 1 << 62, 1, 512 * mib},
+		{scoped, 4, 50, 2 * mib, 50, 2 * mib},
+		{scoped, 4, math.MaxInt32, 2 * mib, 128, 2 * mib},
+		{scoped, 4, math.MaxInt32, 0, 64, 0},
+		{context.Background(), 4, 1000, 1 << 40, 1000, 1 << 40},
+	} {
+		fs.option.MaxMB = tc.maxMB
+		request, alternative := fs.assignRequests(tc.ctx, &operation.StorageOption{DataCenter: "dc1"}, &filer_pb.AssignVolumeRequest{Count: tc.count, ExpectedDataSize: tc.size})
+		for _, r := range []*operation.VolumeAssignRequest{request, alternative} {
+			if r == nil || r.Count != tc.wantN || r.ExpectedDataSize != tc.wantB {
+				t.Errorf("%d of %d bytes with -maxMB=%d: %+v, want %d of %d", tc.count, tc.size, tc.maxMB, r, tc.wantN, tc.wantB)
+			}
+		}
 	}
 }
 

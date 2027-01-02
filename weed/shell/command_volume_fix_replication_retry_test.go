@@ -1,14 +1,18 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -120,5 +124,63 @@ func TestFixUnderReplicatedVolumesRetriesTheOnlyServer(t *testing.T) {
 	}
 	if n := full.copies.Load(); len(fixed) != 0 || n != 3 {
 		t.Errorf("%d volumes fixed after %d copies, want none after 3", len(fixed), n)
+	}
+}
+
+// refusingTrimServer does not let go of volume 1, or does not even answer for it.
+type refusingTrimServer struct {
+	trimTestVolumeServer
+	away bool
+}
+
+func (s *refusingTrimServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	if s.away && req.VolumeId == 1 {
+		return status.Error(codes.Unavailable, "restarting")
+	}
+	return s.trimTestVolumeServer.CopyFile(req, stream)
+}
+
+func (s *refusingTrimServer) VolumeDelete(ctx context.Context, req *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
+	if req.VolumeId == 1 {
+		return nil, status.Error(codes.Unavailable, "restarting")
+	}
+	return s.trimTestVolumeServer.VolumeDelete(ctx, req)
+}
+
+// A surplus replica that stays is an error, after the other volumes are trimmed.
+func TestFixReplicationFailsWhenASurplusReplicaStays(t *testing.T) {
+	if testing.Short() {
+		t.Skip("collects the topology after 15 seconds")
+	}
+	for _, tt := range []struct {
+		name    string
+		missing bool // volume 3 has no second replica, and no server has room for one
+		away    bool // the check before the delete fails already
+	}{{name: "alone"}, {name: "with a volume that cannot be copied", missing: true}, {name: "that cannot be checked", away: true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			servers := []*refusingTrimServer{{away: tt.away}, {away: tt.away}}
+			var nodes []*master_pb.DataNodeInfo
+			for _, server := range servers {
+				nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 1, 2))
+			}
+			if tt.missing {
+				disk := nodes[0].DiskInfos[""]
+				disk.VolumeInfos = disk.VolumeInfos[:1]
+				nodes[1].DiskInfos[""].VolumeInfos = append(nodes[1].DiskInfos[""].VolumeInfos[:1], &master_pb.VolumeInformationMessage{Id: 3, ReplicaPlacement: 1})
+			}
+			commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, &scrubTestMaster{nodes: nodes}), 10*time.Second)
+			defer cancel()
+			commandEnv.ForceNoLock()
+
+			err := (&commandVolumeFixReplication{}).Do([]string{"-apply"}, commandEnv, io.Discard)
+			require.ErrorContains(t, err, "surplus replica of volume 1 on ")
+			if tt.missing {
+				assert.ErrorContains(t, err, "no progress made on 1 under replicated volumes")
+				return
+			}
+			assert.NotContains(t, err.Error(), "volume 2")
+			assert.EqualValues(t, 1, servers[0].deletes.Load()+servers[1].deletes.Load(), "volume 2 is trimmed")
+		})
 	}
 }

@@ -56,6 +56,7 @@ func (s *AdminServer) GetPrincipalSuggestions(ctx context.Context) ([]string, er
 		glog.Warningf("GetPrincipalSuggestions: failed to create role store: %v", err)
 		return suggestions, nil
 	}
+	roleStore.SetGrpcDialOption(s.grpcDialOption)
 	roleArns, err := rolePrincipalArns(ctx, roleStore, s.GetFilerAddress())
 	if err != nil {
 		glog.Warningf("GetPrincipalSuggestions: failed to list roles: %v", err)

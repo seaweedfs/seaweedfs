@@ -810,8 +810,8 @@ func TestDeleteOneVolumeRechecksSurvivorsBeforeDelete(t *testing.T) {
 
 			c := &commandVolumeFixReplication{}
 			deleted, err := c.deleteOneVolume(commandEnv, io.Discard, true, true, []uint32{1}, map[uint32][]*VolumeReplica{1: replicas}, pickDoomed)
-			if err != nil {
-				t.Fatalf("deleteOneVolume: %v", err)
+			if (err != nil) != tc.survivorGoes {
+				t.Fatalf("deleteOneVolume: %v, want an error: %v", err, tc.survivorGoes)
 			}
 			if tc.survivorGoes && !survivor.gone.Load() {
 				t.Fatal("the survivor never served its index")

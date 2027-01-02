@@ -60,6 +60,7 @@ func TestPartialCopyFileRangeLeavesAppendPath(t *testing.T) {
 // neither appends nor takes the ordinary path, and the handle keeps its bytes
 // for a later flush.
 func TestAppendFlushWithUnreadableCapabilitiesKeepsBytes(t *testing.T) {
+	quickFlushRetries(t)
 	shortFilerRetry(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.failConfig.Store(true)
@@ -75,6 +76,19 @@ func TestAppendFlushWithUnreadableCapabilitiesKeepsBytes(t *testing.T) {
 	fake.failConfig.Store(false)
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("flush once the capabilities read = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// The flush that could not read them asks again.
+func TestAppendFlushReadsTheCapabilitiesAgain(t *testing.T) {
+	shortFilerRetry(t)
+	quickFlushRetries(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.failConfig.Store(true)
+	metadataFlushSleep = func(context.Context, time.Duration) { fake.failConfig.Store(false) } // the filer is back
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
 	}
 	wantFileOfThreeRecords(t, fh, fake)
 }

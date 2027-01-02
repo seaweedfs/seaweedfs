@@ -174,8 +174,8 @@ func TestVolumeCheckDiskSyncsEveryReplica(t *testing.T) {
 			if test.flag != "" {
 				args = append(args, test.flag)
 			}
-			if err := (&commandVolumeCheckDisk{}).Do(args, commandEnv, &output); err != nil {
-				t.Fatalf("volume.check.disk: %v\n%s", err, output.String())
+			if err := (&commandVolumeCheckDisk{}).Do(args, commandEnv, &output); (err != nil) != (test.lost != 0) {
+				t.Errorf("volume.check.disk: %v, want an error only for a needle that is not copied", err)
 			}
 			for i, v := range replicas {
 				got := needleContents(t, v)
@@ -245,8 +245,8 @@ func TestVolumeCheckDiskSyncsDeletionsToEveryReplica(t *testing.T) {
 			commandEnv.noLock = true
 
 			var output bytes.Buffer
-			if err := (&commandVolumeCheckDisk{}).Do([]string{"-apply", "-syncDeleted", "-resurrectMissingNeedles"}, commandEnv, &output); err != nil {
-				t.Fatalf("volume.check.disk: %v\n%s", err, output.String())
+			if err := (&commandVolumeCheckDisk{}).Do([]string{"-apply", "-syncDeleted", "-resurrectMissingNeedles"}, commandEnv, &output); (err != nil) != (test.undeletable != 0) {
+				t.Errorf("volume.check.disk: %v, want an error only for a needle that is not deleted", err)
 			}
 			for i, v := range replicas {
 				got := needleContents(t, v)

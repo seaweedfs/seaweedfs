@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -488,7 +489,7 @@ func (h *STSHandlers) handleAssumeRoleWithWebIdentity(w http.ResponseWriter, r *
 				AccessKeyId:     response.Credentials.AccessKeyId,
 				SecretAccessKey: response.Credentials.SecretAccessKey,
 				SessionToken:    response.Credentials.SessionToken,
-				Expiration:      response.Credentials.Expiration.Format(time.RFC3339),
+				Expiration:      response.Credentials.Expiration.UTC().Format(time.RFC3339),
 			},
 			SubjectFromWebIdentityToken: response.AssumedRoleUser.Subject,
 			PackedPolicySize:            computePackedPolicySize(sessionPolicyJSON),
@@ -742,10 +743,6 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
 }
 
-// ldapUsernameKey is the condition key with the name that an LDAP provider has for the
-// user who logged in.
-const ldapUsernameKey = "ldap:username"
-
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
 	r = h.withTrustConditions(r, "")
@@ -856,7 +853,7 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
 	trustConditions := sts.TrustRequest(r.Context())
 	trustConditions[policy.FederatedProviderKey] = identity.Provider
-	trustConditions[ldapUsernameKey] = identity.UserID
+	trustConditions[policy_engine.LDAPUsernameKey] = identity.UserID
 	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
@@ -1108,7 +1105,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 				AccessKeyId:     stsCredsDet.AccessKeyId,
 				SecretAccessKey: stsCredsDet.SecretAccessKey,
 				SessionToken:    sessionToken,
-				Expiration:      expiration.Format(time.RFC3339),
+				Expiration:      expiration.UTC().Format(time.RFC3339),
 			},
 			FederatedUser: FederatedUser{
 				FederatedUserId: federatedUserId,
@@ -1283,7 +1280,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		AccessKeyId:     accessKeyId,
 		SecretAccessKey: secretAccessKey,
 		SessionToken:    sessionToken,
-		Expiration:      expiration.Format(time.RFC3339),
+		Expiration:      expiration.UTC().Format(time.RFC3339),
 	}
 
 	assumedUser := &AssumedRoleUser{
@@ -1500,7 +1497,7 @@ func (h *STSHandlers) writeSTSErrorResponse(w http.ResponseWriter, r *http.Reque
 
 	message := errInfo.Message
 	if err != nil {
-		message = err.Error()
+		message = s3err.ErrorText(err.Error())
 	}
 
 	response := STSErrorResponse{

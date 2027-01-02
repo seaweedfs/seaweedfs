@@ -134,7 +134,7 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 	}, func(primary pb.ServerAddress) error {
 		fs.moveCreate(req, primary)
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.CreateEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -165,7 +165,7 @@ func (fs *FilerServer) updateEntryUnderLock(ctx context.Context, req *filer_pb.U
 	}, func(primary pb.ServerAddress) error {
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.UpdateEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -188,7 +188,7 @@ func (fs *FilerServer) deleteEntryUnderLock(ctx context.Context, req *filer_pb.D
 	}, func(primary pb.ServerAddress) error {
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.DeleteEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.DeleteEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}
@@ -211,7 +211,7 @@ func (fs *FilerServer) atomicRenameEntryUnderLock(ctx context.Context, req *file
 	}, func(primary pb.ServerAddress) error {
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.AtomicRenameEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := client.AtomicRenameEntry(fs.withCallerAuthContext(ctx), req)
 			if e != nil {
 				return e
 			}

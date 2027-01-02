@@ -176,7 +176,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		if keyHoldsNestedKeys {
 			stored = cloneProtoEntry(read)
 		}
-		if errCode := s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys); errCode != s3err.ErrNone {
+		if entry, errCode = s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys); errCode != s3err.ErrNone {
 			return errCode
 		}
 		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, stored)
@@ -421,7 +421,9 @@ func keepRenamedContentType(srcEntry *filer_pb.Entry, dstObject string) bool {
 // they change nothing for the source. Failing to record a token costs this rename its
 // idempotency and nothing else, so the move goes ahead; without its type, the object
 // could be served as a page, so the rename fails.
-func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) s3err.ErrorCode {
+//
+// It returns the entry as the filer holds it then.
+func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) (*filer_pb.Entry, s3err.ErrorCode) {
 	current := cloneProtoEntry(srcEntry)
 
 	typeKept := keepRenamedContentType(srcEntry, dstObject)
@@ -437,36 +439,35 @@ func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, s
 	// renameKeyHoldingNestedKeys writes the destination out of this entry, so both
 	// reach it without a write of their own.
 	if keyHoldsNestedKeys || !typeKept && !tokenMarked {
-		return s3err.ErrNone
+		return srcEntry, s3err.ErrNone
 	}
 
 	// AtomicRenameEntry moves the entry as the filer holds it. The condition keeps
 	// the write off an object that another writer changed in the meantime.
 	srcDir, _ := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
-	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
+	var stamped *filer_pb.UpdateEntryResponse
+	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		stamped, err = filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
 			Directory: srcDir,
 			Entry:     srcEntry,
-			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-				ExpectedEntry: current,
-			}}},
+			Condition: entryUnchanged(current),
 		})
+		return err
 	})
 	if err == nil {
-		return s3err.ErrNone
+		return cmp.Or(stamped.GetMetadataEvent().GetEventNotification().GetNewEntry(), current), s3err.ErrNone
 	}
 	glog.Warningf("RenameObject %s: record token or type on %s: %v", bucket, srcObject, err)
 	if !typeKept {
-		return s3err.ErrNone
+		return current, s3err.ErrNone
 	}
 	switch status.Code(err) {
 	case codes.FailedPrecondition:
-		return s3err.ErrConditionalRequestConflict
+		return nil, s3err.ErrConditionalRequestConflict
 	case codes.NotFound:
-		return s3err.ErrNoSuchKey
+		return nil, s3err.ErrNoSuchKey
 	}
-	return filerErrorToS3Error(err)
+	return nil, filerErrorToS3Error(err)
 }
 
 // withRenameWriteLocks holds the object write lock of both keys across the
@@ -506,19 +507,21 @@ func (s3a *S3ApiServer) lookupRenameDestination(bucket, dstObject string) (*file
 	return entry, s3err.ErrNone
 }
 
-// renameObjectEntry moves the source as the filer holds it or, given the source as stored,
-// writes the destination out of srcEntry and removes the source.
+// renameObjectEntry moves the source while the filer holds it as srcEntry, which the
+// policies were checked on, or, given the source as stored, writes the destination out of
+// srcEntry and removes the source.
 func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
 	srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
 	dstDir, dstName := util.FullPath(s3a.toFilerPath(bucket, dstObject)).DirAndName()
 
 	if stored != nil {
-		return s3a.renameKeyHoldingNestedKeys(bucket, srcObject, dstObject, srcEntry, stored)
+		return s3a.renameKeyHoldingNestedKeys(ctx, bucket, srcObject, dstObject, srcEntry, stored)
 	}
 
 	// A PUT of a key nested under either key holds the lock of its own key only, and
-	// can make a directory of the source or the destination in the meantime.
-	var becameDirectory error
+	// can make a directory of the source or the destination in the meantime. A routed
+	// write of the source does not take the lock at all.
+	var changed error
 	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory:            srcDir,
@@ -526,16 +529,20 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 			NewDirectory:            dstDir,
 			NewName:                 dstName,
 			FailIfSourceIsDirectory: true,
+			SourceCondition:         entryUnchanged(srcEntry),
 		})
-		if err != nil && strings.HasSuffix(status.Convert(err).Message(), ": "+filer_pb.ErrExistingIsDirectory.Error()) {
-			// Final: another filer may not have that key yet.
-			becameDirectory = err
-			return nil
+		if err != nil {
+			message := status.Convert(err).Message()
+			if strings.HasSuffix(message, ": "+filer_pb.ErrExistingIsDirectory.Error()) || strings.HasSuffix(message, ": "+filer_pb.ErrPreconditionFailed.Error()) {
+				// Final: another filer may not have that key or that write yet.
+				changed = err
+				return nil
+			}
 		}
 		return err
 	})
-	if becameDirectory != nil {
-		glog.V(1).Infof("RenameObject %s: %s => %s: %v", bucket, srcObject, dstObject, becameDirectory)
+	if changed != nil {
+		glog.V(1).Infof("RenameObject %s: %s => %s: %v", bucket, srcObject, dstObject, changed)
 		return s3err.ErrConditionalRequestConflict
 	}
 	if err != nil {
@@ -545,10 +552,12 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		}
 		// the destination's storage rule refused it, as it would a PUT there
 		switch message := status.Convert(err).Message(); {
-		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
+		case keptByPathRule(err), strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
 			return s3err.ErrAccessDenied
 		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
 			return s3err.ErrKeyTooLongError
+		case strings.Contains(message, filer_pb.ErrBucketDeleted.Error()):
+			return s3err.ErrNoSuchBucket
 		}
 		return s3err.ErrInternalError
 	}
@@ -562,7 +571,7 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 // directory it also is. Routed writes do not take the object write lock, so the source
 // goes only while it is as stored. When it is not, or after a crash between the two
 // steps, the destination is written and the source still there, which a retry settles.
-func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
+func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(ctx context.Context, bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
@@ -580,12 +589,12 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
-		return s3err.ErrInternalError
+		return s3a.mapCopyErrorToS3Error(err)
 	}
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFileOnce(dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(context.WithoutCancel(ctx), dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 		entry.RemoteEntry = nil // describes the remote object of the source's key
@@ -593,7 +602,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
 		// Any other failure can follow a stored destination, which holds the copies.
-		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) {
+		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) || errors.Is(err, filer_pb.ErrBucketDeleted) {
 			s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
 		}
 		return filerErrorToS3Error(err)

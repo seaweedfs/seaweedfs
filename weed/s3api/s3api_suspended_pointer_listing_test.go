@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func TestSuspendedPointerUpdateDoesNotListTheVersions(t *testing.T) {
 			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(latest)},
 		},
 	}}}
-	require.NoError(t, newPutTestServer(t, startFakeFiler(t, f)).updateIsLatestFlagsForSuspendedVersioning("b", "a"))
+	require.NoError(t, newPutTestServer(t, startFakeFiler(t, f)).updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "a"))
 
 	require.Zero(t, f.lists.Load(), "listings")
 	f.mu.Lock()

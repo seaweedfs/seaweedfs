@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -22,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // A commit repairs the manifests that its caller may read, with permissions of
@@ -74,8 +76,15 @@ func TestManifestRepairReadsWhatTheCallerMayRead(t *testing.T) {
 				if tc.bucketDeny != "" {
 					s3a.policyEngine = NewBucketPolicyEngine()
 					s3a.iam.policyEngine = s3a.policyEngine
-					require.NoError(t, s3a.iam.policyEngine.engine.SetBucketPolicy(rowsTestBucket,
-						`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+rowsTestBucket+`/*",`+tc.bucketDeny+`}]}`))
+					// On the bucket: loading its configuration replaces what the engine has.
+					bucket := proto.Clone(fs.Get("/buckets", rowsTestBucket)).(*filer_pb.Entry)
+					bucket.Extended[BUCKET_POLICY_METADATA_KEY] = []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + rowsTestBucket + `/*",` + tc.bucketDeny + `}]}`)
+					_, err := fs.Client.UpdateEntry(t.Context(), &filer_pb.UpdateEntryRequest{Directory: "/buckets", Entry: bucket})
+					require.NoError(t, err)
+					s3a.iam.primeBucketForIAM = func(bucket string) s3err.ErrorCode {
+						_, code := s3a.getBucketConfig(bucket)
+						return code
+					}
 				}
 				require.NoError(t, s3a.iam.PutPolicy("limits", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
 				require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{

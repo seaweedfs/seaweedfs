@@ -68,15 +68,14 @@ func isAllDigits(s string) bool {
 
 // removeStaleStagingFiles deletes the staging files that a crash or a failed
 // write left beside the volume files. The loader never opens them, so nothing
-// else would. The copying/ directory is left alone: it can hold the only copy
-// of a file a crashed VolumeCopy moved aside.
+// else would.
 func (l *DiskLocation) removeStaleStagingFiles() {
 	dirs := []string{l.Directory}
 	if l.IdxDirectory != l.Directory {
 		dirs = append(dirs, l.IdxDirectory)
 	}
 	for _, dir := range dirs {
-		var stale []string
+		stale := stagedCopies(filepath.Join(dir, "copying"))
 		if err := eachDirEntry(dir, func(entry os.DirEntry) bool {
 			if entry.IsDir() || stagingFileTarget(entry.Name()) == "" {
 				return true
@@ -98,4 +97,24 @@ func (l *DiskLocation) removeStaleStagingFiles() {
 			}
 		}
 	}
+}
+
+// stagedCopies lists what a VolumeCopy that was cut off had received. Only the
+// volume server writes there, so their age does not matter. A replaced_ file is
+// left alone: it can be the only copy of a file the copy moved aside.
+func stagedCopies(copyingDir string) (staged []string) {
+	if err := eachDirEntry(copyingDir, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		ext := filepath.Ext(name)
+		if strings.HasPrefix(name, "replaced_") || ext != ".dat" && ext != ".idx" && ext != ".vif" {
+			return true
+		}
+		if _, _, err := parseCollectionVolumeId(strings.TrimSuffix(name, ext)); err == nil {
+			staged = append(staged, filepath.Join(copyingDir, name))
+		}
+		return true
+	}); err != nil && !os.IsNotExist(err) {
+		glog.Warningf("scan %s for copies that were cut off: %v", copyingDir, err)
+	}
+	return staged
 }

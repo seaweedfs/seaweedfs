@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -304,8 +305,8 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 	plan := &localToRemoteSyncPlan{}
 
 	for localPath, localEntry := range localFiles {
-		// Skip directories
-		if localEntry.IsDirectory {
+		// Skip directories, and files whose content is only on the remote
+		if localEntry.IsDirectory || !filer.HasData(localEntry) && localEntry.IsInRemoteOnly() {
 			continue
 		}
 
@@ -376,18 +377,14 @@ func syncFileToRemote(commandEnv *CommandEnv, remoteStorage remote_storage.Remot
 	}
 
 	// Update local entry with remote information
+	readEntry := proto.Clone(localEntry).(*filer_pb.Entry)
+	remoteEntry.LastLocalSyncTsNs = time.Now().UnixNano()
+	localEntry.RemoteEntry = remoteEntry
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		ctx := context.Background()
-
-		// Update local entry with remote information
-		remoteEntry.LastLocalSyncTsNs = time.Now().UnixNano()
-		localEntry.RemoteEntry = remoteEntry
-
-		// Update the entry
-		_, updateErr := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory: string(dir),
-			Entry:     localEntry,
-		})
+		stale, updateErr := updateEntryIfUnchanged(context.Background(), client, string(dir), localEntry, readEntry)
+		if stale {
+			return fmt.Errorf("%s changed after it was listed, the remote may have its older content: copy it again with -forceUpdate", dir.Child(localEntry.Name))
+		}
 		if updateErr != nil {
 			return fmt.Errorf("failed to update local entry: %w", updateErr)
 		}

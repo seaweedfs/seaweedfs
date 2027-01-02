@@ -883,3 +883,24 @@ func TestShouldGrowVolumesWithinLocation(t *testing.T) {
 		t.Error("an unconstrained grow sees the non-crowded writable and is not needed")
 	}
 }
+
+// An estimate takes a volume out of the writable list for a few heartbeats at
+// most, however far off it is.
+func TestWrongSizeEstimateIsSoonForgotten(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":1000, "replication":"000"}], "limit":10}}}}`, 10000)
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	if _, _, _, _, err := topo.PickForWrite(1, option, vl, 1<<62); err != nil {
+		t.Fatal(err)
+	}
+	if writable, _ := vl.GetWritableVolumeCount(); writable != 0 {
+		t.Fatalf("%d writable volumes after an estimate past the limit", writable)
+	}
+	vl.sizeTracking[1].fullSince = time.Now().Add(-capacityRecoveryDelay)
+	for range 3 {
+		advanceSizeTrackingClock(vl, 1, 5*time.Second)
+		vl.UpdateVolumeSize(1, 1000, 0, true)
+	}
+	if writable, _ := vl.GetWritableVolumeCount(); writable != 1 {
+		t.Fatalf("the volume is not writable, its effective size is %d", vl.sizeTracking[1].effectiveSize)
+	}
+}

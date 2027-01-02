@@ -25,7 +25,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -47,6 +50,21 @@ type copyTestFiler struct {
 	mu                                              sync.Mutex
 	created                                         []*filer_pb.Entry
 	assigned                                        []*filer_pb.AssignVolumeRequest
+	existing, updated                               *filer_pb.Entry
+}
+
+func (f *copyTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.existing.GetName() != req.Name {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.existing}, nil
+}
+
+func (f *copyTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updated = req.Entry
+	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
 func (f *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -189,6 +207,50 @@ func TestFilerCopyTypesEmptyFiles(t *testing.T) {
 	}
 	if want := map[string]string{"site.css": "", "empty.json": mime.TypeByExtension(".json")}; !maps.Equal(got, want) {
 		t.Errorf("types = %q, want %q", got, want)
+	}
+}
+
+func TestFilerCopyKeepsTheSettingsOfAnExistingFolder(t *testing.T) {
+	existing := &filer_pb.Entry{
+		Name:        "photos",
+		IsDirectory: true,
+		Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0777), Crtime: 1, Ctime: 1},
+		Extended:    map[string][]byte{"Seaweed-X-Amz-Versioning": []byte("Enabled")},
+		Content:     []byte("tags and policy"),
+		Quota:       1 << 30,
+	}
+	fake := &copyTestFiler{existing: existing}
+	filerAddress := startCopyTestFiler(t, fake)
+	initCopyTestOptions(t)
+
+	dir := filepath.Join(t.TempDir(), "photos")
+	if err := os.Mkdir(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.Stat(dir) // the umask applies
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runCopy(cmdFilerCopy, []string{dir, "http://" + string(filerAddress) + "/buckets/"}) || CommandExitStatus() != 0 {
+		t.Fatalf("copy failed, exit status %d", CommandExitStatus())
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.created) != 0 {
+		t.Fatalf("the folder is replaced by %v", fake.created)
+	}
+	want := proto.Clone(existing).(*filer_pb.Entry)
+	attr := fake.updated.GetAttributes()
+	if attr.GetFileMode() != uint32(source.Mode()) {
+		t.Errorf("mode %o, want the one of the source", attr.GetFileMode())
+	}
+	if attr.GetCtime() != attr.GetMtime() || attr.GetCtimeNs() != attr.GetMtimeNs() {
+		t.Errorf("ctime %d, want the mtime %d", attr.GetCtime(), attr.GetMtime())
+	}
+	want.Attributes = attr
+	if !proto.Equal(fake.updated, want) || attr.GetCrtime() != 1 {
+		t.Errorf("stored %v, want %v", fake.updated, want)
 	}
 }
 
@@ -730,6 +792,35 @@ func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"/dest/c.txt", "/dest/inner"}; !slices.Equal(got, want) {
 		t.Errorf("copy link/.. creates %q, want %q", got, want)
+	}
+}
+
+func TestGenFileCopyTaskSkipsALinkToAFolderAboveIt(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"self": ".", filepath.Join("sub", "up"): "..", "other": "sub"} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Skip(err)
+		}
+	}
+
+	tasks := make(chan FileCopyTask, 10)
+	skipped := 0
+	go func() {
+		defer close(tasks)
+		genFileCopyTask(root, "/dest/", tasks, func(error) { skipped++ })
+	}()
+	var got []string
+	for task := range tasks {
+		if got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation)); len(got) > 10 {
+			t.Fatalf("the copy does not end: %q", got)
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"/dest/repo", "/dest/repo/other", "/dest/repo/sub"}; !slices.Equal(got, want) || skipped != 3 {
+		t.Errorf("creates %q and skips %d links, want %q and 3", got, skipped, want)
 	}
 }
 

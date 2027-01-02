@@ -107,6 +107,17 @@ func FilerTokenGrantCovers(prev, next EncodedJwt) bool {
 	return true
 }
 
+// FilerTokenPrefixes lists, from the token's unverified claims, the paths its
+// holder may read, empty when the token is not scoped. ok is false when the
+// token cannot be decoded or names a prefix the filer would refuse.
+func FilerTokenPrefixes(token EncodedJwt) (prefixes []string, ok bool) {
+	claims, ok := FilerTokenClaims(token)
+	if !ok {
+		return nil, false
+	}
+	return filerTokenPrefixes(claims)
+}
+
 // filerTokenPrefixes lists the paths a token may read, empty when it is not
 // scoped. ok is false when a prefix is not a clean absolute path, which the
 // filer refuses.

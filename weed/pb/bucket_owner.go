@@ -112,6 +112,7 @@ func (o *bucketOwners) learn(ctx context.Context, header metadata.MD) {
 		delete(o.owners, bucket)
 		return
 	}
+	NoteListedFiler(ServerAddress(named[1]))
 	if o.owners == nil {
 		o.owners, o.checks = make(map[string]string), make(map[string]*filerCheck)
 	}

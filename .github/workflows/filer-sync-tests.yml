@@ -8,6 +8,7 @@ on:
       - 'weed/replication/**'
       - 'weed/command/filer_sync*.go'
       - 'weed/server/filer_grpc_server*.go'
+      - '!weed/**/*_test.go'
       - 'test/filer_sync/**'
       - '.github/workflows/filer-sync-tests.yml'
   pull_request:
@@ -17,6 +18,7 @@ on:
       - 'weed/replication/**'
       - 'weed/command/filer_sync*.go'
       - 'weed/server/filer_grpc_server*.go'
+      - '!weed/**/*_test.go'
       - 'test/filer_sync/**'
       - '.github/workflows/filer-sync-tests.yml'
 

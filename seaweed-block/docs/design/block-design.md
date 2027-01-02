@@ -218,7 +218,9 @@ stateDiagram-v2
   Bound --> Bound: same assignment republished
   Bound --> Bound: IntentRefreshEndpoint (endpoint version + 1), only on the line it was decided against
   Bound --> Reassigned: IntentReassign (max epoch + 1), also to the same replica when its process restarted (replicated volumes)
+  Reassigned --> Reassigned: new primary not ready yet, healthy, within its boot grace (kept, not fenced)
   Reassigned --> Bound: new primary serves at the new epoch
+  Reassigned --> Reassigned: grace over, or a fault reported (replaced at the next epoch)
   Bound --> Deleting: deletion reservation (id never reused)
   Deleting --> [*]
 ```
@@ -256,6 +258,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 ```mermaid
 stateDiagram-v2
   [*] --> Unknown
+  [*] --> Degraded: named late in the installed generation, and the store has an entry
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s

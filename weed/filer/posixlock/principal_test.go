@@ -149,7 +149,7 @@ func TestManagerReapExpiredDropsScopedLeasesAndKeepsUnleasedUnscopedLocks(t *tes
 	m, clock, start := newScopedTestManager()
 	lease := Lease{TTL: 15 * time.Second, NotAfter: start.Add(time.Hour)}
 	m.TryLock("scoped", Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1, Principal: "a"}, lease)
-	m.TryLock("unscoped", Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1}, lease)
+	m.TryLock("unscoped", Range{Start: 0, End: 9, Type: Write, Sid: 1, Owner: 1}, Lease{})
 
 	clock.Set(start.Add(time.Hour))
 	if reaped := m.ReapExpired(15 * time.Second); len(reaped) != 1 || reaped[0] != 1 {

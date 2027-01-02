@@ -511,10 +511,14 @@ func (s *AdminServer) DeleteBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"message": "Bucket deleted successfully",
-		"bucket":  bucketName,
-	})
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted successfully")
+}
+
+func (s *AdminServer) writeBucketDeleted(w http.ResponseWriter, r *http.Request, bucketName, message string) {
+	writeJSON(w, http.StatusOK, struct {
+		Message string `json:"message"`
+		DeletedBucket
+	}{message, s.usersOfDeletedBuckets(r.Context(), bucketName)[0]})
 }
 
 // UpdateBucketOwner updates the owner of an S3 bucket

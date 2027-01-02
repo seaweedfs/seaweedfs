@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 type namingFiler struct {
@@ -265,4 +266,39 @@ func TestOwnerOutOfReachIsCheckedAgainOnlyAfterAnInterval(t *testing.T) {
 	o.forget("/buckets/b", owner.address.ToGrpcAddress())
 	o.learn(ctx, header)
 	require.False(t, known())
+}
+
+// A token is signed for the filer that gets the call, also when that is not the
+// one the client connected to.
+func TestTokenIsSignedForTheFilerThatGetsTheCall(t *testing.T) {
+	owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
+	var signedFor []string
+	ctx := security.WithPeerTokenSigner(context.Background(), func(address string) security.EncodedJwt {
+		signedFor = append(signedFor, address)
+		return "token"
+	})
+	creds := grpc.WithTransportCredentials(insecure.NewCredentials())
+	require.NoError(t, WithFilerClient(false, 0, filer.address, creds, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: "/", Name: "f"})
+		return err
+	}))
+	require.Equal(t, []string{filer.address.ToGrpcAddress()}, signedFor)
+	filer.setOwner(owner, owner.signature)
+	require.Eventually(t, func() bool {
+		by, err := lookupAt(filer, "/buckets/b", "f")
+		return err == nil && by == owner.signature
+	}, 10*time.Second, 10*time.Millisecond)
+
+	signedFor = nil
+	require.NoError(t, WithFilerClient(false, 0, filer.address, creds, func(client filer_pb.SeaweedFilerClient) error {
+		if _, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "f"}); err != nil {
+			return err
+		}
+		stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: "/buckets/b"})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		return err
+	}))
+	require.Equal(t, []string{owner.address.ToGrpcAddress(), owner.address.ToGrpcAddress()}, signedFor)
 }

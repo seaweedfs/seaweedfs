@@ -37,7 +37,7 @@ func (fs *FilerServer) corsAllowOrigin(origin string) (string, bool) {
 func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	inFlightGauge := stats.FilerInFlightRequestsGauge.WithLabelValues(r.Method)
+	inFlightGauge := stats.FilerInFlightRequestsGauge.WithLabelValues(stats.MethodLabel(r.Method))
 	inFlightGauge.Inc()
 	defer inFlightGauge.Dec()
 
@@ -63,7 +63,7 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(method *string) {
 		stats.FilerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.FilerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())
@@ -85,11 +85,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
 				return
 			}
-			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than
 			// observing a second time, which would count the request twice.
+			// An answer that breaks off panics, so this comes first.
 			requestMethod = stats.ChunkProxy
+			fs.proxyToVolumeServer(w, r, fileId)
 			return
 		}
 	}
@@ -100,7 +101,7 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
-		fs.serveFilerRequest(w, r, &requestMethod)
+		fs.serveFilerRequest(w, r)
 	})
 }
 
@@ -129,7 +130,7 @@ func checkRequestPath(r *http.Request) error {
 	return fmt.Errorf("%w: %q", errScopePathNotCanonical, p)
 }
 
-func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request, requestMethod *string) {
+func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 
 	switch r.Method {
@@ -174,7 +175,6 @@ func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request,
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:
-		*requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
@@ -305,7 +305,7 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("Access-Control-Allow-Headers", "OPTIONS, GET, HEAD")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 	}
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(method *string) {
 		stats.FilerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.FilerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())

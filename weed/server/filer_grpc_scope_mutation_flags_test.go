@@ -21,6 +21,15 @@ func TestScopeUnaryRenameAndLockBoundaries(t *testing.T) {
 		})
 		return err
 	})
+	expectScopeDenied(t, h, "AtomicRenameEntry", "rename under a condition", func() error {
+		_, err := c.AtomicRenameEntry(scopeCtx(t), &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: aliceWS, OldName: "old", NewDirectory: aliceWS, NewName: "new",
+			SourceCondition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_EXTENDED_EXISTS, ExtKey: filer.ExtRemoteRenameSourceKey,
+			}}},
+		})
+		return err
+	})
 	expectScopeDenied(t, h, "PosixLock", "cross-prefix unary lock", func() error {
 		_, err := c.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{Key: scopePosixLockKeyPrefix + bobWS + "/file"})
 		return err

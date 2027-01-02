@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -81,9 +82,20 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 		grpcDialOption,
 	)
 	sharedFilerAccessor.TokenSource = security.FilerAdminToken
+	var liveFilers atomic.Pointer[[]pb.ServerAddress]
+	liveFilers.Store(&filerAddresses)
+	sharedFilerAccessor.GetFilers = func() []pb.ServerAddress { return *liveFilers.Load() }
+	go keepNodesRefreshed(ctx, "filers", nodeRefreshInterval, func() ([]pb.ServerAddress, error) {
+		return discoverFilersWithMasterClient(ctx, masterClient, filerGroup)
+	}, func(filers []pb.ServerAddress) {
+		// masters that just restarted list no filer yet, while the known ones still work
+		if len(filers) > 0 {
+			liveFilers.Store(&filers)
+		}
+	})
 
 	brokers := newBrokerDirectory(brokerAddresses)
-	go brokers.keepRefreshed(ctx, brokerRefreshInterval, func() ([]string, error) {
+	go brokers.keepRefreshed(ctx, nodeRefreshInterval, func() ([]string, error) {
 		return discoverBrokersWithMasterClient(ctx, masterClient, filerGroup)
 	})
 

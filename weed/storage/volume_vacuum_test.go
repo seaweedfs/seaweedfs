@@ -167,7 +167,8 @@ func testCompactionByIndex(t *testing.T, needleMapKind NeedleMapKind) {
 // When that tombstone is the .dat tail, its .idx entry must carry the real
 // offset, not 0, or the post-commit integrity check can't see the trailing
 // tombstone and wrongly flips the volume read-only — loading a
-// SortedFileNeedleMap instead of the writable LevelDb map.
+// SortedFileNeedleMap instead of the writable LevelDb map. Without the entry
+// the record alone tells that the needle was deleted.
 func TestCommitCompactDeletionTailKeepsWritable(t *testing.T) {
 	dir := t.TempDir()
 
@@ -209,6 +210,15 @@ func TestCommitCompactDeletionTailKeepsWritable(t *testing.T) {
 	if v.noWriteOrDelete {
 		t.Fatal("volume reloaded read-only after a deletion-tail compaction")
 	}
+	v.Close()
+
+	idxName := v.FileName(".idx")
+	if err := os.Truncate(idxName, fileSize(t, idxName)-types.NeedleMapEntrySize); err != nil {
+		t.Fatal(err)
+	}
+	v = newTornTailTestVolume(t, dir)
+	defer v.Close()
+	assertNotReadable(t, v, 3)
 }
 
 func TestCommitCompactKeepsEmptyNeedleWrittenDuringCompaction(t *testing.T) {
@@ -1338,6 +1348,44 @@ func TestVacuumKeepsUnexpiredNeedleTtlOnPlainVolume(t *testing.T) {
 			}
 			if _, err := v.readNeedle(&needle.Needle{Id: 100}, nil, nil); err != nil {
 				t.Fatalf("needle with an unexpired 7d TTL was removed by vacuum: %v", err)
+			}
+		})
+	}
+}
+
+func TestVacuumCountsVolumeTtlFromAppend(t *testing.T) {
+	ttl, _ := needle.ReadTTL("30d")
+	for _, method := range []string{"index", "data"} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer v.Close()
+			n := newRandomNeedle(1)
+			n.Ttl = ttl
+			n.SetHasTtl()
+			n.LastModified = uint64(time.Now().AddDate(0, 0, -60).Unix())
+			n.SetHasLastModifiedDate()
+			if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+				t.Fatalf("read before the vacuum: %v", err)
+			}
+			compact := v.CompactByIndex
+			if method == "data" {
+				compact = v.CompactByVolumeData
+			}
+			if err := compact(nil); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+				t.Fatalf("a file uploaded just now with an old modified time is gone after the vacuum: %v", err)
 			}
 		})
 	}

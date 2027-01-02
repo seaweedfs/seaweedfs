@@ -104,7 +104,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+			if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 				return
 			}
 			versioningState, err = s3a.getVersioningState(bucket)
@@ -137,8 +137,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// Checksums describing the archive body are verified while it spools, then
-	// scrubbed so members are validated against their own bytes instead.
+	// Checksums describing the archive body are verified while it spools.
 	requestQuery := parseRequestQuery(r)
 	archiveMd5 := r.Header.Get("Content-Md5")
 	var archiveMd5Hash hash.Hash
@@ -164,7 +163,6 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		expectedArchiveChecksum = lookupHeaderOrQuery(r, requestQuery, archiveChecksumHeader)
 	}
-	scrubArchiveChecksums(r)
 	// Content-Encoding describes the archive body on the wire; the members it
 	// fans out to are stored as-is.
 	r.Header.Del("Content-Encoding")
@@ -197,8 +195,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		if err == nil {
 			tarStream, err = filer.OpenTarArchive(r.Context(), ra, size)
 		}
-	} else if zr, err = zip.NewReader(ra, size); err == nil {
-		err = filer.CheckZipLimits(zr)
+	} else {
+		zr, err = filer.OpenZip(ra, size)
 	}
 	if err != nil {
 		glog.V(1).Infof("extractZipObject: archive for %s/%s: %v", bucket, object, err)
@@ -342,7 +340,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		// Write helpers read the object from route vars, e.g. for the SSE-KMS
 		// encryption context ARN; point them at the member, not the archive.
-		memberReq := mux.SetURLVars(r, map[string]string{
+		memberReq := mux.SetURLVars(withoutArchiveChecksums(r), map[string]string{
 			"bucket": bucket,
 			"object": memberKey,
 		})
@@ -380,7 +378,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			fail(memberKey, authCode)
 			return
 		}
-		memberReq := mux.SetURLVars(r.Clone(r.Context()), map[string]string{
+		memberReq := mux.SetURLVars(withoutArchiveChecksums(r), map[string]string{
 			"bucket": bucket,
 			"object": markerKey,
 		})
@@ -521,9 +519,11 @@ func verifyArchiveChecksums(expectedMd5 string, md5Hash hash.Hash, expectedCheck
 	return s3err.ErrNone
 }
 
-// scrubArchiveChecksums removes request checksums that describe the archive
-// body; members are validated against their own bytes.
-func scrubArchiveChecksums(r *http.Request) {
+// withoutArchiveChecksums is r to write a member with: without the checksums
+// that describe the archive body, as members are validated against their own
+// bytes. Policies have to see the headers that were sent.
+func withoutArchiveChecksums(r *http.Request) *http.Request {
+	r = r.Clone(r.Context())
 	isChecksumHeader := func(k string) bool {
 		k = strings.ToLower(k)
 		return k == "content-md5" || k == "x-amz-trailer" || k == "x-amz-content-sha256" ||
@@ -541,4 +541,5 @@ func scrubArchiveChecksums(r *http.Request) {
 		}
 	}
 	r.URL.RawQuery = query.Encode()
+	return r
 }

@@ -27,6 +27,8 @@ fn registration(client_addr: &str, filer_group: &str, metrics_port: u16) -> Keep
         lance_port: 0,
         lance_tls: false,
         s3_endpoint: String::new(),
+        s3_port: 0,
+        s3_tls: false,
     }
 }
 

@@ -2,7 +2,6 @@ package weed_server
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -138,35 +137,21 @@ func (vs *VolumeServer) lookupEcVolumePeers(master pb.ServerAddress, vid uint32,
 // does — the EC delete model already tolerates that divergence. The first peer
 // that yields a non-empty .ecx wins; a peer with no index or a 0-byte stub is
 // skipped (the orphan shards are non-empty, so a 0-byte index cannot be theirs).
-// A failed copy removes its partial file so a later attempt is not blocked by a
-// stub.
 func (vs *VolumeServer) fetchEcIndexFromPeers(peers []pb.ServerAddress, m storage.EcVolumeMissingIndex) bool {
 	idxBaseFileName := storage.VolumeFileName(m.IdxDir, m.Collection, int(m.VolumeId))
 	dataBaseFileName := storage.VolumeFileName(m.DataDir, m.Collection, int(m.VolumeId))
 	ecxPath := idxBaseFileName + ".ecx"
 
-	removePartial := func(path string) {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			glog.Warningf("ec volume %d: remove partial %s: %v", m.VolumeId, path, err)
-		}
-	}
-
 	for _, peer := range peers {
 		err := operation.WithVolumeServerClient(true, peer, vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			// .ecx is mandatory; a peer without it errors and we move on.
-			if _, err := vs.doCopyFile(client, true, m.Collection, uint32(m.VolumeId), math.MaxUint32, math.MaxInt64, idxBaseFileName, ".ecx", false, false, nil); err != nil {
-				removePartial(ecxPath)
+			// .ecx is mandatory; a peer without it errors and we move on. It is
+			// put in place last: a server that stops before would mount the
+			// shards with a part of it, and not look for the index again.
+			stagedEcx, err := vs.stageEcxFile(client, m.Collection, uint32(m.VolumeId), ecxPath, util.NewWriteThrottler(vs.maintenanceBytePerSecond))
+			if err != nil {
 				return err
 			}
-			info, statErr := os.Stat(ecxPath)
-			if statErr != nil {
-				removePartial(ecxPath)
-				return fmt.Errorf("stat copied .ecx %s: %w", ecxPath, statErr)
-			}
-			if info.IsDir() || info.Size() == 0 {
-				removePartial(ecxPath)
-				return fmt.Errorf("peer %s served an unusable .ecx (size %d)", peer, info.Size())
-			}
+			defer os.Remove(stagedEcx)
 			// .ecj is the source peer's deletion journal; .vif carries EC params
 			// and EncodeTsNs. Both are best-effort: a missing .ecj is recreated at
 			// mount and a missing .vif falls back to default EC parameters. The
@@ -178,6 +163,14 @@ func (vs *VolumeServer) fetchEcIndexFromPeers(peers []pb.ServerAddress, m storag
 			}
 			if _, err := vs.doCopyFile(client, true, m.Collection, uint32(m.VolumeId), math.MaxUint32, math.MaxInt64, dataBaseFileName, ".vif", false, true, nil); err != nil {
 				glog.Warningf("ec volume %d: copy .vif from %s: %v", m.VolumeId, peer, err)
+			}
+			if err := os.Rename(stagedEcx, ecxPath); err != nil {
+				return err
+			}
+			// The index is in place. Without the sync it can be gone after a power
+			// loss, and is fetched again then.
+			if err := syncCopiedDirs(dataBaseFileName, idxBaseFileName); err != nil {
+				glog.Warningf("ec volume %d: sync the fetched .ecx: %v", m.VolumeId, err)
 			}
 			return nil
 		})

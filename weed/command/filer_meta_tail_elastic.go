@@ -68,7 +68,9 @@ func toExtendedStrings(extended map[string][]byte) map[string]string {
 	return result
 }
 
-func sendToElasticSearchFunc(servers string, esIndex string) (func(resp *filer_pb.SubscribeMetadataResponse) error, error) {
+// sendToElasticSearchFunc keeps a document for each entry that is wanted. An
+// event with two paths comes when either of them is.
+func sendToElasticSearchFunc(servers string, esIndex string, wanted func(dir, name string) bool) (func(resp *filer_pb.SubscribeMetadataResponse) error, error) {
 	options := []elastic.ClientOptionFunc{}
 	options = append(options, elastic.SetURL(strings.Split(servers, ",")...))
 	options = append(options, elastic.SetSniff(false))
@@ -85,10 +87,11 @@ func sendToElasticSearchFunc(servers string, esIndex string) (func(resp *filer_p
 			dir, name := resp.Directory, event.OldEntry.Name
 			id := util.Md5String([]byte(util.NewFullPath(dir, name)))
 			println("delete", id)
-			_, err := client.Delete().Index(esIndex).Id(id).Do(context.Background())
-			return err
+			if _, err := client.Delete().Index(esIndex).Id(id).Do(context.Background()); err != nil && !elastic.IsNotFound(err) {
+				return err
+			}
 		}
-		if event.NewEntry != nil {
+		if event.NewEntry != nil && wanted(event.NewParentPath, event.NewEntry.Name) {
 			// add a new file or update the same file
 			esEntry, id := toEsEntry(event)
 			value, err := jsoniter.Marshal(esEntry)

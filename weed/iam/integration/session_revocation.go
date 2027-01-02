@@ -16,7 +16,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc"
 )
 
 // RevocationEntry is one row in the revocation list. ExpiresAt is set to the
@@ -90,7 +89,7 @@ func (m *MemorySessionRevocationStore) Purge(ctx context.Context, _ string, befo
 // call — O(1) on a name-indexed filer. Purge enumerates the directory; that
 // cost is operator-controlled (cron-driven) so the hot path stays cheap.
 type FilerSessionRevocationStore struct {
-	grpcDialOption       grpc.DialOption
+	filerDialOption
 	basePath             string
 	filerAddressProvider func() string
 	names                *storedNameRekey

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"regexp"
 	"slices"
@@ -1093,7 +1094,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
 		// Service, etc.): a caller is only one of them. A "*" beside another type is for
-		// the callers of its own type, unless every type matches.
+		// the callers of its own type, unless every type matches. A Deny takes the "*" of
+		// AWS as AWS does, for everybody.
 		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
@@ -1104,9 +1106,20 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			if effect == "Deny" && principalType == "AWS" && principalHasName(principalValue, "*") {
+				return true
+			}
 			matchesAll = matchesAll && matches
 		}
 		return matchesAll
+	}
+
+	// A list without a type is refused by now. One that is stored denies those it names.
+	if principals, ok := principal.([]interface{}); ok && effect == "Deny" {
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			return e.matchesPrincipal(principal, effect, evalCtx) ||
+				e.matchesPrincipal(map[string]interface{}{"Federated": principal}, effect, evalCtx)
+		})
 	}
 
 	// Unknown principal format
@@ -1568,6 +1581,41 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	})
 }
 
+// serviceKeyPrefixes have the keys with what a request says of itself. The others are for claims:
+// jwt:, oidc:, saml: and the name of a provider.
+var serviceKeyPrefixes = []string{"aws", "s3", "s3tables", "s3vectors", "sts", "iam", "kms"}
+
+// isSubjectKey reports whether a key has the subject of a token: sub, jwt:sub, oidc:sub or that of
+// a provider, whose name can have a port. Another claim can end in :sub too, such as oidc:custom:sub.
+func isSubjectKey(key string) bool {
+	name, found := strings.CutSuffix(key, ":sub")
+	if !found {
+		return key == "sub"
+	}
+	_, port, found := strings.Cut(name, ":")
+	return !found || port != "" && port[0] >= '0' && port[0] <= '9' && !strings.Contains(port, ":")
+}
+
+// isRoundedIn reports whether a policy has the value of a claim as a number that lost digits: one
+// without quotes is a float64, and is stored as one. Other values, and the subject of a token, are text and not numbers.
+func isRoundedIn(key, value string, expectedValues interface{}) bool {
+	const exactBelow = 1 << 53
+	key = strings.ToLower(key)
+	service, _, _ := strings.Cut(key, ":")
+	if slices.Contains(serviceKeyPrefixes, service) && !strings.HasPrefix(key, "aws:principaltag/") ||
+		isSubjectKey(key) || strings.Trim(value, "0123456789+-.eE") != "" {
+		return false
+	}
+	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
+		number, ok := expected.(float64)
+		if !ok || math.Abs(number) < exactBelow {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		return err == nil && parsed == number
+	})
+}
+
 func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, useWildcard, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
@@ -1579,7 +1627,8 @@ func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, s
 			}
 		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
-			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
+			return shouldMatch == (slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) }) ||
+				isRoundedIn(key, value, expectedValues))
 		}) {
 			return false
 		}
@@ -1734,6 +1783,10 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 
 		if str, ok := stringifyClaimValue(value); ok {
 			return str
+		}
+		// Of a tag with several values it is the first, as in bucket policies.
+		if values := conditionStrings(value); len(values) > 0 && strings.HasPrefix(variable, "aws:PrincipalTag/") {
+			return values[0]
 		}
 
 		// Value is a non-scalar (array/object) we can't meaningfully substitute

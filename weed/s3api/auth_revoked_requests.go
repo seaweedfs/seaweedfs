@@ -132,10 +132,27 @@ func (iam *IdentityAccessManagement) abortWhenRevoked(f http.HandlerFunc, identi
 			req.stream = http.NewResponseController(w)
 		}
 		r = r.WithContext(context.WithValue(ctx, inFlightRequestKey{}, req))
+		// A change since the request authenticated is checked before the handler
+		// runs: a later abort does not stop one that is done with the client.
+		// Until due is 0, revalidate leaves req alone.
+		due := int64(1)
+		req.due.Store(due)
 		tracked.add(req)
 		defer tracked.remove(req)
-		if tracked.generation.Load() != since {
-			iam.scheduleRevalidation(bucket, false)
+		for checked := since; due > 0; due = req.due.Add(-due) {
+			for now := tracked.generation.Load(); now != checked; now = tracked.generation.Load() {
+				checked = now
+				current, errCode := iam.authorizeInFlight(req)
+				if errCode == s3err.ErrNone && !tracked.tracks(req) {
+					errCode = s3err.ErrAccessDenied
+				}
+				if errCode != s3err.ErrNone {
+					s3err.WriteErrorResponse(w, r, iam.refineDenialForBucketName(r, current, errCode))
+					return
+				}
+				r.Header.Set(s3_constants.AmzAccountId, current.Account.Id)
+				r = r.WithContext(recordIdentityInContext(r, current))
+			}
 		}
 		f(w, r)
 	}
@@ -326,20 +343,18 @@ func (iam *IdentityAccessManagement) refreshIdentity(r *http.Request, identity *
 
 // revalidateInFlight schedules a re-check of every request in flight.
 func (iam *IdentityAccessManagement) revalidateInFlight() {
-	iam.scheduleRevalidation("", true)
+	iam.scheduleRevalidation("")
 }
 
 // revalidateBucketInFlight schedules a re-check of the requests on bucket.
 func (iam *IdentityAccessManagement) revalidateBucketInFlight(bucket string) {
 	if bucket != "" {
-		iam.scheduleRevalidation(bucket, true)
+		iam.scheduleRevalidation(bucket)
 	}
 }
 
-// scheduleRevalidation re-checks the requests on bucket, or all of them. Only
-// an access change advances the generation: a catch-up for a request tracked
-// late must not, or overlapping admissions would keep scheduling each other.
-func (iam *IdentityAccessManagement) scheduleRevalidation(bucket string, changed bool) {
+// scheduleRevalidation re-checks the requests on bucket, or all of them.
+func (iam *IdentityAccessManagement) scheduleRevalidation(bucket string) {
 	if iam == nil || iam.inFlight == nil {
 		return
 	}
@@ -355,9 +370,7 @@ func (iam *IdentityAccessManagement) scheduleRevalidation(bucket string, changed
 	}
 	// Bumped before pending can take this scope, so a request tracked after
 	// that pass sees the change.
-	if changed {
-		t.generation.Add(1)
-	}
+	t.generation.Add(1)
 	t.mu.Unlock()
 	select {
 	case t.kick <- struct{}{}:
@@ -388,16 +401,20 @@ func (iam *IdentityAccessManagement) revalidateLoop() {
 // revalidate aborts req when its access was revoked.
 func (iam *IdentityAccessManagement) revalidate(req *inFlightRequest) {
 	for due := req.due.Load(); due > 0; due = req.due.Add(-due) {
-		if iam.inFlight.tracks(req) && iam.deniesInFlight(req) {
+		if !iam.inFlight.tracks(req) {
+			continue
+		}
+		if _, errCode := iam.authorizeInFlight(req); errCode != s3err.ErrNone {
 			iam.inFlight.abortBecause(req, "its access was revoked")
 		}
 	}
 }
 
-// deniesInFlight lets a running reload finish, but does not keep the next one
-// waiting while it decides. A denial that a reload overlapped is decided again:
-// it can be of identities installed without their policies.
-func (iam *IdentityAccessManagement) deniesInFlight(req *inFlightRequest) bool {
+// authorizeInFlight decides req again, and returns its identity as it is now. It
+// lets a running reload finish, but does not keep the next one waiting while it
+// decides. A denial that a reload overlapped is decided again: it can be of
+// identities installed without their policies.
+func (iam *IdentityAccessManagement) authorizeInFlight(req *inFlightRequest) (*Identity, s3err.ErrorCode) {
 	left := iam.inFlight.checkTimeout
 	for {
 		reloads := iam.reloadMu.waitIdle()
@@ -405,12 +422,14 @@ func (iam *IdentityAccessManagement) deniesInFlight(req *inFlightRequest) bool {
 		overdue := time.AfterFunc(left, func() {
 			iam.inFlight.abortBecause(req, "its access could not be checked again in time")
 		})
-		identity := iam.currentIdentity(req)
-		denied := identity == nil || iam.authorizeRequest(req.recheckRequest(), identity, req.action) != s3err.ErrNone
+		identity, errCode := iam.currentIdentity(req), s3err.ErrAccessDenied
+		if identity != nil {
+			errCode = iam.authorizeRequest(req.recheckRequest(), identity, req.action)
+		}
 		overdue.Stop()
 		left -= time.Since(start)
-		if !denied || left <= 0 || iam.reloadMu.count.Load() == reloads {
-			return denied
+		if errCode == s3err.ErrNone || left <= 0 || iam.reloadMu.count.Load() == reloads {
+			return identity, errCode
 		}
 	}
 }

@@ -328,6 +328,15 @@ func (wfs *WFS) lookupOwnerEntry(ctx context.Context, path util.FullPath) (*file
 // and unlink can still find it via FindFileHandle (P1-2 fix).  It is
 // removed from fhMap only after the drain completes (RemoveFileHandle).
 func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
+	released := wfs.releaseHandle(handleId)
+	if released != nil && released.kernelInodeOld.Load() {
+		go wfs.renewKernelInode(released.inode, released.lastKnownPath())
+	}
+}
+
+// releaseHandle returns the handle that is gone with this release, nil if it is
+// still open or has its flush to come.
+func (wfs *WFS) releaseHandle(handleId FileHandleId) *FileHandle {
 	// Hold pendingAsyncFlushMu across the counter decrement and the
 	// pending-flush registration.  Lock ordering: pendingAsyncFlushMu → fhMap.
 	wfs.pendingAsyncFlushMu.Lock()
@@ -357,7 +366,7 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 			delete(wfs.pendingAsyncFlush, fhToRelease.inode)
 			close(done)
 			wfs.pendingAsyncFlushMu.Unlock()
-			return
+			return fhToRelease
 		}
 		// Add(1) while holding the mutex so WaitForAsyncFlush cannot
 		// observe a zero counter and close the channel before we send.
@@ -367,13 +376,14 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 		// Send after unlock to avoid deadlock — workers acquire the
 		// same mutex during cleanup.
 		wfs.asyncFlushCh <- &asyncFlushItem{fh: fhToRelease, done: done}
-		return
+		return nil
 	}
 	wfs.pendingAsyncFlushMu.Unlock()
 
 	if fhToRelease != nil {
 		fhToRelease.ReleaseHandle()
 	}
+	return fhToRelease
 }
 
 // waitForPendingAsyncFlush blocks until any in-flight async flush for

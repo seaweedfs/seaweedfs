@@ -317,7 +317,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 
 	if dateBytes, exists := entry.Extended[s3_constants.ExtRetentionUntilDateKey]; exists {
 		if timestamp, err := strconv.ParseInt(string(dateBytes), 10, 64); err == nil {
-			t := time.Unix(timestamp, 0)
+			t := time.Unix(timestamp, 0).UTC()
 			retention.RetainUntilDate = &t
 		} else {
 			return nil, fmt.Errorf("failed to parse retention timestamp for %s/%s: corrupted timestamp data", bucket, object)

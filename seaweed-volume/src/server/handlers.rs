@@ -67,7 +67,7 @@ const MAX_DEFLATE_RATIO: u64 = 1032;
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
-enum GunzipError {
+pub(super) enum GunzipError {
     /// Input was not valid gzip / decode failed — callers may fall back to raw.
     Decode,
     /// Decompressed output would exceed the limit — must be rejected.
@@ -922,6 +922,7 @@ async fn batch_delete_file_ids(
                 skip_cookie_check: true,
                 fsync: false,
                 skip_replica_check: false,
+                appended_by_ns: 0,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -2217,7 +2218,9 @@ async fn read_and_respond(
         request_kind.has_image_ops,
         request_kind.has_range,
         &mut response_headers,
-    ) {
+    )
+    .await
+    {
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
@@ -3064,7 +3067,7 @@ async fn range_from_source_response(
 }
 
 /// The needle data, decompressed and image-processed as the request needs.
-fn buffered_payload(
+async fn buffered_payload(
     n: Needle,
     headers: &HeaderMap,
     query: &ReadQueryParams,
@@ -3131,10 +3134,10 @@ fn buffered_payload(
     // Image crop and resize — Go checks extensions separately per operation.
     // Crop: .png .jpg .jpeg .gif (no .webp). Resize: .png .jpg .jpeg .gif .webp.
     if is_image_crop_ext(ext) {
-        data = maybe_crop_image(&data, ext, query);
+        data = maybe_crop_image(&data, ext, query).await;
     }
     if is_image_resize_ext(ext) {
-        data = maybe_resize_image(&data, ext, query);
+        data = maybe_resize_image(&data, ext, query).await;
     }
     ControlFlow::Continue(data)
 }
@@ -3669,15 +3672,15 @@ fn extract_extension_from_path(path: &str) -> String {
     parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
-fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let width = query.width.unwrap_or(0);
     let height = query.height.unwrap_or(0);
     if width == 0 && height == 0 {
         return data.to_vec();
     }
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3734,7 +3737,7 @@ fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::Dyna
     cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
-fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let (x1, y1, x2, y2) = match (query.crop_x2, query.crop_y2) {
         (Some(x2), Some(y2)) => {
             let x1 = query.crop_x1.unwrap_or(0);
@@ -3748,8 +3751,8 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -4968,7 +4971,7 @@ async fn store_upload(
     // Fix JPEG orientation from EXIF data before storing (matches Go behavior).
     let (body_data, body_rewritten) =
         if state.fix_jpg_orientation && crate::images::is_jpeg(&mime_type, &filename) {
-            let fixed = crate::images::fix_jpg_orientation(&body_data_raw);
+            let fixed = crate::images::fix_jpg_orientation(&body_data_raw).await;
             let rewritten = fixed != body_data_raw;
             (fixed, rewritten)
         } else {
@@ -5509,14 +5512,16 @@ pub(crate) async fn read_for_delete(
     found
 }
 
-/// Appends the tombstone of a needle.
+/// Appends the tombstone of a needle, unless it was appended after a nonzero
+/// `appended_by_ns`.
 pub(crate) async fn delete_needle(
     vol: Arc<crate::storage::volume::Volume>,
     mut n: Needle,
+    appended_by_ns: u64,
     fsync: bool,
 ) -> Result<Size, crate::storage::volume::VolumeError> {
     let disk = vol.disk();
-    let delete = move || vol.delete_needle(&mut n, fsync);
+    let delete = move || vol.delete_needle_appended_by(&mut n, appended_by_ns, fsync);
     if fsync {
         disk_io::run(disk, delete).await?
     } else {
@@ -5937,7 +5942,7 @@ async fn delete_needle_and_replicas(
             Ok(vol) if vol.is_no_write_or_delete() => {
                 Err(crate::storage::volume::VolumeError::ReadOnly(vid))
             }
-            Ok(vol) => delete_needle(vol, n, fsync).await,
+            Ok(vol) => delete_needle(vol, n, 0, fsync).await,
         }
     };
 
@@ -6602,10 +6607,10 @@ async fn try_expand_chunk_manifest(
     }
 
     if is_image_crop_ext(&cm_ext) {
-        result = maybe_crop_image(&result, &cm_ext, query);
+        result = maybe_crop_image(&result, &cm_ext, query).await;
     }
     if is_image_resize_ext(&cm_ext) {
-        result = maybe_resize_image(&result, &cm_ext, query);
+        result = maybe_resize_image(&result, &cm_ext, query).await;
     }
     Some(ControlFlow::Continue((result, response_headers)))
 }
@@ -7185,7 +7190,7 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
+pub(super) fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     let mut decompressed = Vec::new();
     gunzip_to_vec(data, &mut decompressed)?;
     Ok(decompressed)
@@ -7464,8 +7469,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn test_an_image_over_the_bound_is_served_as_stored() {
+    #[tokio::test]
+    async fn test_an_image_over_the_bound_is_served_as_stored() {
         let data = crate::images::tests::png_declaring(8193, 8192);
         let query = ReadQueryParams {
             width: Some(1),
@@ -7473,12 +7478,12 @@ pub(crate) mod tests {
             crop_y2: Some(1),
             ..Default::default()
         };
-        assert!(maybe_crop_image(&data, ".png", &query) == data);
-        assert!(maybe_resize_image(&data, ".png", &query) == data);
+        assert!(maybe_crop_image(&data, ".png", &query).await == data);
+        assert!(maybe_resize_image(&data, ".png", &query).await == data);
     }
 
-    #[test]
-    fn test_resize_image_by_one_side_keeps_the_ratio() {
+    #[tokio::test]
+    async fn test_resize_image_by_one_side_keeps_the_ratio() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7495,7 +7500,7 @@ pub(crate) mod tests {
                     mode: mode.map(str::to_string),
                     ..Default::default()
                 };
-                let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+                let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
                 let img = image::load_from_memory(&resized).unwrap();
                 assert_eq!(
                     (img.width(), img.height()),
@@ -7506,8 +7511,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_by_both_sides_stays_within_the_source() {
+    #[tokio::test]
+    async fn test_resize_image_by_both_sides_stays_within_the_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7532,7 +7537,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -7542,8 +7547,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_from_a_narrow_source() {
+    #[tokio::test]
+    async fn test_resize_image_from_a_narrow_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(10000, 10)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7558,7 +7563,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -10083,6 +10088,47 @@ pub(crate) mod tests {
         drop(places);
         assert_eq!(status(1).await.unwrap().into_inner().cookie, TEST_COOKIE);
         assert!(query(1).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn query_reads_compressed_files() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        use tokio_stream::StreamExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let plain = b"{\"n\":1}\n{\"n\":2}\n".repeat(100);
+        let gz = try_gzip_data(&plain).unwrap();
+        let service = crate::server::grpc_server::VolumeGrpcService {
+            state: state.clone(),
+        };
+        let query = async |id, data: &[u8], compressed: bool| {
+            let path = put_test_needle_with(&state, id, data, |n| {
+                if compressed {
+                    n.set_is_compressed();
+                }
+            });
+            let request = volume_server_pb::QueryRequest {
+                selections: vec!["n".to_string()],
+                from_file_ids: vec![path.trim_start_matches('/').to_string()],
+                input_serialization: Some(volume_server_pb::query_request::InputSerialization {
+                    json_input: Some(Default::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut stripes = service
+                .query(tonic::Request::new(request))
+                .await?
+                .into_inner();
+            stripes.next().await.unwrap().map(|s| s.records)
+        };
+
+        let want = b"{n:1}{n:2}".repeat(100);
+        assert_eq!(query(1, &plain, false).await.unwrap(), want);
+        assert_eq!(query(2, &gz, true).await.unwrap(), want);
+        // flagged by the upload, but plain
+        assert_eq!(query(3, &plain, true).await.unwrap(), want);
+        assert!(query(4, &gz[..gz.len() / 2], true).await.is_err());
     }
 
     /// A delete that does not find the needle looks again once it has cancelled the
@@ -17817,7 +17863,7 @@ Content-Type: application/octet-stream\r\n\r\n"
         let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
         tagged.extend_from_slice(exif);
         tagged.extend_from_slice(&encoded.into_inner()[2..]);
-        let rotated = crate::images::fix_jpg_orientation(&tagged);
+        let rotated = crate::images::fix_jpg_orientation(&tagged).await;
         assert_ne!(rotated, tagged);
 
         let request = Request::builder()
@@ -17894,7 +17940,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             ..Needle::default()
         };
         volume.read_needle(&mut stored).unwrap();
-        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged).await);
         assert!(stored.data != tagged);
     }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
@@ -163,7 +164,7 @@ func (s *STSService) SigningKeys() (signingKey, previousKey []byte) {
 }
 
 // SetSigningKeys replaces the keys of the sessions. Those signed with previousKey,
-// if there is one, go on, and those signed with any other key end.
+// if it is one that could sign them, go on, and those signed with any other key end.
 func (s *STSService) SetSigningKeys(signingKey, previousKey []byte) error {
 	if len(signingKey) < MinSigningKeyLength {
 		return fmt.Errorf(ErrSigningKeyTooShort, MinSigningKeyLength)
@@ -173,7 +174,7 @@ func (s *STSService) SetSigningKeys(signingKey, previousKey []byte) error {
 	}
 	generator := NewTokenGenerator(signingKey, s.Config.Issuer)
 	var previousGenerator *TokenGenerator
-	if len(previousKey) > 0 {
+	if len(previousKey) >= MinSigningKeyLength {
 		previousGenerator = NewTokenGenerator(previousKey, s.Config.Issuer)
 	}
 	s.keysMu.Lock()
@@ -400,6 +401,11 @@ type SessionInfo struct {
 	// BoundResource is what the session was issued for, when the minting
 	// service recorded it (AssumeRoleForPrincipal).
 	BoundResource string `json:"boundResource,omitempty"`
+
+	// BoundIdentity and BoundCertificate are the identity of a request without a key
+	// that the session was issued for, and the entry its client certificate matched.
+	BoundIdentity    string `json:"boundIdentity,omitempty"`
+	BoundCertificate string `json:"boundCertificate,omitempty"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -840,6 +846,9 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 		delete(requestContext, "aws:username")
 	}
 
+	// A claim of that name does not make the user one of an LDAP provider.
+	delete(requestContext, policy_engine.LDAPUsernameKey)
+
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
 	// provider has already filtered the claim namespace through its
 	// AllowedPrincipalTagKeys list (see filterPrincipalTags), so anything
@@ -1046,6 +1055,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// to the service, which checks it when the session is used.
 	BoundResource string
 
+	// BoundIdentity binds the session to the identity of a request without a key, and
+	// BoundCertificate to the entry that its client certificate matched.
+	BoundIdentity, BoundCertificate string
+
 	// NotAfter, when set, is the latest the session may expire, such as when
 	// the caller's own credential does.
 	NotAfter time.Time
@@ -1099,6 +1112,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 			c.WithKeyExpiration(request.NotAfter)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
 			c.WithBoundResource(request.BoundResource)
+			c.WithBoundIdentity(request.BoundIdentity, request.BoundCertificate)
 			if request.UserName != "" {
 				c.WithUser(request.UserName, request.ParentUser)
 			}
@@ -1145,7 +1159,7 @@ func (s *STSService) IsIssuer(token string) bool {
 	if s == nil || s.Config == nil {
 		return false
 	}
-	if s.tokenGenerator != nil && s.tokenGenerator.verified.Contains(token) {
+	if generator := s.GetTokenGenerator(); generator != nil && generator.verified.Contains(token) {
 		return true
 	}
 	parsed, _, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
