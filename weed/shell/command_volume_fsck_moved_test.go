@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -42,6 +43,7 @@ type changeAfterLog struct {
 
 func (s *changeAfterLog) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
 	if s.change != nil {
+		s.Skew = time.Minute // past that end
 		s.change(s.Filer)
 	}
 	return s.Filer.SubscribeMetadata(req, stream)

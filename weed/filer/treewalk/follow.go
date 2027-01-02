@@ -50,31 +50,45 @@ const (
 // It leaves out none that is not stamped above the one before: two filers can stamp
 // alike, and a filer can go back in its log. So an event can come twice.
 func FollowThroughNow(ctx context.Context, client filer_pb.FilerClient, clientName, prefix string, sinceNs int64, each func(event *filer_pb.SubscribeMetadataResponse) error) error {
-	var untilNs int64
-	if err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
-		resp, err := c.Ping(ctx, &filer_pb.PingRequest{WithLogTsNs: true})
-		if err != nil {
-			return fmt.Errorf("ask how far the metadata log has come: %w", err)
-		}
-		if untilNs = resp.LogTsNs; untilNs == 0 { // an older filer
-			untilNs = resp.StartTimeNs
-		}
-		return nil
-	}); err != nil {
+	reachedNs, err := LogReachedTsNs(ctx, client)
+	if err != nil {
+		return err
+	}
+	reachedNs += int64(filersApart)
+	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("a change is under way for more than %v", maxLogLag))
+	defer cancel()
+	if err := waitForSnapshot(waitCtx, client, util.FullPath(prefix), reachedNs); err != nil {
+		return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, reachedNs), err)
+	}
+	// A change that was under way is in the log after those that overtook it, so all of
+	// them are below where the log has come to by now, but not below reachedNs.
+	untilNs, err := LogReachedTsNs(ctx, client)
+	if err != nil {
 		return err
 	}
 	untilNs += int64(filersApart)
-	waitCtx, cancel := context.WithTimeoutCause(ctx, maxLogLag, fmt.Errorf("a change is under way for more than %v", maxLogLag))
-	defer cancel()
-	if err := waitForSnapshot(waitCtx, client, util.FullPath(prefix), untilNs); err != nil {
-		return fmt.Errorf("wait for the metadata log to come to %v: %w", time.Unix(0, untilNs), err)
-	}
 	return subscribe(ctx, client, clientName, prefix, sinceNs, untilNs, func(event *filer_pb.SubscribeMetadataResponse) error {
 		if event.EventNotification == nil {
 			return nil
 		}
 		return each(event)
 	})
+}
+
+// LogReachedTsNs is a log position that no change the filer has made is above, by the
+// clock of the filer.
+func LogReachedTsNs(ctx context.Context, client filer_pb.FilerClient) (reached int64, err error) {
+	err = client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		resp, err := c.Ping(ctx, &filer_pb.PingRequest{WithLogTsNs: true})
+		if err != nil {
+			return fmt.Errorf("ask how far the metadata log has come: %w", err)
+		}
+		if reached = resp.LogTsNs; reached == 0 { // an older filer
+			reached = resp.StartTimeNs
+		}
+		return nil
+	})
+	return reached, err
 }
 
 // subscribe streams the responses of one metadata subscription to each, up to
