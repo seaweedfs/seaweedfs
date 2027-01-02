@@ -58,8 +58,15 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 				return
 			}
+			counts := updateCounts{}
+			for _, update := range updates {
+				if err := counts.add(update.Action()); err != nil {
+					writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+					return
+				}
+			}
 		}
-		if max(len(updates), len(req.Requirements)) > maxCommitUpdates {
+		if len(req.Requirements) > maxCommitUpdates {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+errTooManyUpdates.Error())
 			return
 		}
@@ -124,7 +131,8 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		}
 		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+			reqErr := saveMetadataError("view metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 

@@ -266,6 +266,38 @@ func TestOffsetFetchOfAllTopicsWhenListingFails(t *testing.T) {
 	}
 }
 
+type unreadableStorage struct{ ConsumerOffsetStorage }
+
+func (unreadableStorage) FetchOffset(string, string, int32) (int64, string, error) {
+	return -1, "", errors.New("filer unavailable")
+}
+
+// A stored offset that cannot be read is answered with a retriable error, not as never committed.
+func TestOffsetFetchWhenReadingFails(t *testing.T) {
+	handler := &Handler{groupCoordinator: consumer.NewGroupCoordinator(), consumerOffsetStorage: unreadableStorage{}}
+	t.Cleanup(handler.groupCoordinator.Close)
+
+	request := append(binary.BigEndian.AppendUint16(nil, 1), 'g')
+	request = binary.BigEndian.AppendUint32(request, 1) // topics
+	request = append(binary.BigEndian.AppendUint16(request, 1), 'a')
+	request = binary.BigEndian.AppendUint32(request, 1) // partitions
+	request = binary.BigEndian.AppendUint32(request, 0)
+	for version := uint16(1); version <= 5; version++ {
+		got, err := handler.handleOffsetFetch(1, version, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loading := binary.BigEndian.AppendUint16(nil, uint16(ErrorCodeOffsetLoadInProgress))
+		want := loading // of the partition
+		if version >= 2 {
+			want = append(want, loading...) // and of the group
+		}
+		if !bytes.HasSuffix(got, want) {
+			t.Errorf("OffsetFetch v%d: got %x, want it to end with %x", version, got, want)
+		}
+	}
+}
+
 // OffsetFetch with a null topic array asks for every offset the group has, stored or in memory.
 func TestOffsetFetchOfAllTopicsReturnsEveryCommittedOffset(t *testing.T) {
 	storage := consumer_offset.NewMemoryStorage()

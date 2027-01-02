@@ -111,6 +111,10 @@ type STSSessionClaims struct {
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
 	MaxDuration int64     `json:"max_dur,omitempty"` // maximum session duration in seconds
 
+	// KeyExpiresAt is when the access key ends that the first of a chain of
+	// sessions was requested with, if it does. No session of the chain is longer.
+	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
+
 	// ParentUser is a stable hash of (sub, iss) for tokens minted from an OIDC
 	// identity. It survives token rotation since only the (sub, iss) tuple is
 	// guaranteed stable per OpenID Connect Core 1.0. Empty for non-federated
@@ -132,6 +136,12 @@ type STSSessionClaims struct {
 	// BoundResource is what the session was issued for, as the minting service
 	// writes it. The session ends with it.
 	BoundResource string `json:"bind_res,omitempty"`
+
+	// BoundIdentity is the identity the session was issued for if its request had no
+	// key to bind to, and BoundCertificate the entry that its client certificate
+	// matched. The session ends with them.
+	BoundIdentity    string `json:"bind_id,omitempty"`
+	BoundCertificate string `json:"bind_cert,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -161,6 +171,10 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 	var expiresAt time.Time
 	if c.ExpiresAt != nil {
 		expiresAt = c.ExpiresAt.Time
+	}
+	var keyExpiresAt time.Time
+	if c.KeyExpiresAt != nil {
+		keyExpiresAt = c.KeyExpiresAt.Time
 	}
 
 	var credentials *Credentials
@@ -196,12 +210,15 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
+		KeyExpiresAt:     keyExpiresAt,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
 		BoundResource:             c.BoundResource,
+		BoundIdentity:             c.BoundIdentity,
+		BoundCertificate:          c.BoundCertificate,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -215,7 +232,7 @@ func (c *STSSessionClaims) clone() *STSSessionClaims {
 	copied.Policies = slices.Clone(c.Policies)
 	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
 	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
-	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt, &copied.KeyExpiresAt} {
 		if *date != nil {
 			*date = &jwt.NumericDate{Time: (*date).Time}
 		}
@@ -311,12 +328,20 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 		WithRequestContext(maps.Clone(session.IssuedContext)).
 		WithSourceAccessKeyId(session.SourceAccessKeyId).
 		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
-		WithBoundResource(session.BoundResource)
+		WithBoundResource(session.BoundResource).
+		WithBoundIdentity(session.BoundIdentity, session.BoundCertificate)
 }
 
 // WithBoundResource binds the session to what it is issued for.
 func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
 	c.BoundResource = resource
+	return c
+}
+
+// WithBoundIdentity binds the session to an identity that has no key in the request,
+// and to the entry that its client certificate matched, if it has one.
+func (c *STSSessionClaims) WithBoundIdentity(name, certificate string) *STSSessionClaims {
+	c.BoundIdentity, c.BoundCertificate = name, certificate
 	return c
 }
 
@@ -333,6 +358,14 @@ func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
 // WithMaxDuration sets the maximum session duration
 func (c *STSSessionClaims) WithMaxDuration(duration time.Duration) *STSSessionClaims {
 	c.MaxDuration = int64(duration.Seconds())
+	return c
+}
+
+// WithKeyExpiration records the end of the access key that the session goes back to.
+func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
+	if !end.IsZero() {
+		c.KeyExpiresAt = jwt.NewNumericDate(end)
+	}
 	return c
 }
 

@@ -172,3 +172,33 @@ func TestTierMoveNeedsAnIntactSource(t *testing.T) {
 		})
 	}
 }
+
+// A replica that could not be deleted stays on the old tier, so the volume is not
+// reported as moved. Running the command again deletes it.
+func TestTierMoveFailsWhenAnOldReplicaStays(t *testing.T) {
+	// the first is on the target tier already, the other one refuses to be deleted
+	holders := []*master_pb.DataNodeInfo{
+		startConfigureReplicationTestVolumeServer(t, &tierUploadVolumeServer{copies: 2, index: tierUploadIndex(1, 2, 3)}, 7),
+		startConfigureReplicationTestVolumeServer(t, &tierUploadVolumeServer{copies: 2, index: tierUploadIndex(1, 2, 3)}, 7),
+	}
+	disk := holders[0].DiskInfos[""]
+	disk.Type, disk.VolumeInfos[0].DiskType, disk.MaxVolumeCount = "ssd", "ssd", 8
+	holders[0].DiskInfos = map[string]*master_pb.DiskInfo{"ssd": disk}
+	_, topology := configureReplicationTestEnv(holders...)
+	master := &tierMoveTwoHoldersMaster{fsckIndexMaster{topology: topology}, holders}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 20*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+	require.Eventually(t, func() bool {
+		locations, _ := env.MasterClient.GetLocationsClone(7)
+		return len(locations) == 2
+	}, 3*time.Second, 10*time.Millisecond)
+
+	var output bytes.Buffer
+	moved, err := MoveVolumesToTier(context.Background(), env, &output, topology, []needle.VolumeId{7}, TierMoveOptions{ToDiskType: types.SsdType, Apply: true})
+
+	assert.Contains(t, output.String(), "failed to delete volume 7 on "+holders[1].Id)
+	assert.Empty(t, moved)
+	assert.ErrorContains(t, err, "the old replica on "+holders[1].Id+" is not deleted")
+}

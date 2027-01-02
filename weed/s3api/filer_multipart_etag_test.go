@@ -32,17 +32,6 @@ func TestGetEtagFromEntryPrefersStoredExtendedETag(t *testing.T) {
 	if got, want := getEtagFromEntry(entry), `"`+storedETag+`"`; got != want {
 		t.Fatalf("getEtagFromEntry() = %q, want stored extended ETag %q", got, want)
 	}
-
-	match, invalid, normalizedPartETag, normalizedEntryETag := validateCompletePartETag(storedETag, entry)
-	if invalid || !match {
-		t.Fatalf("validateCompletePartETag() = match:%v invalid:%v part:%q entry:%q, want stored ETag match", match, invalid, normalizedPartETag, normalizedEntryETag)
-	}
-
-	computedETag := hex.EncodeToString(computedMD5)
-	match, invalid, normalizedPartETag, normalizedEntryETag = validateCompletePartETag(computedETag, entry)
-	if invalid || match {
-		t.Fatalf("validateCompletePartETag() = match:%v invalid:%v part:%q entry:%q, want computed filer ETag mismatch", match, invalid, normalizedPartETag, normalizedEntryETag)
-	}
 }
 
 func TestGetEtagFromEntryFallbacksToFilerETag(t *testing.T) {

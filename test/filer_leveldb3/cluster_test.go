@@ -208,7 +208,7 @@ func (c *cluster) start(name string, args ...string) *process {
 func (c *cluster) startBinary(name, binary string, args ...string) *process {
 	log, err := os.OpenFile(filepath.Join(c.dir, name+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	require.NoError(c.t, err)
-	cmd := exec.Command(binary, args...)
+	cmd := testutil.ServerCommand(binary, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = c.dir, log, log
 	require.NoError(c.t, cmd.Start())
 	p := &process{cmd: cmd, done: make(chan struct{})}

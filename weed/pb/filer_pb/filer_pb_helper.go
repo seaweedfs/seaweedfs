@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/viant/ptrie"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -555,7 +557,8 @@ var (
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
-	ErrBucketDeleted       = errors.New("the bucket was deleted while the write waited")
+	ErrBucketNameTaken     = errors.New("bucket name is taken")
+	ErrBucketDeleted       = errors.New("the bucket was deleted before the write")
 )
 
 // NotWriteOwnerReason marks a routed write refused by a filer whose own ring
@@ -604,6 +607,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrLockNotHeld
 	case FilerError_STORE_NOT_SHARED:
 		return ErrStoreNotShared
+	case FilerError_BUCKET_NAME_TAKEN:
+		return ErrBucketNameTaken
 	case FilerError_BUCKET_DELETED:
 		return ErrBucketDeleted
 	default:
@@ -878,3 +883,43 @@ func (fp *FilerConf_PathConf) Key() interface{} {
 // PlacementOnlyKey asks AssignVolume to resolve the storage rule without
 // allocating a file ID. Older filers return a full assignment, also usable.
 const PlacementOnlyKey = "weed-placement-only"
+
+// RequireBucketKey has CreateEntry and ObjectTransaction answer BUCKET_DELETED
+// when the bucket of a new entry is missing, instead of making the bucket.
+// Nothing was stored then.
+// Older filers ignore it.
+const RequireBucketKey = "weed-require-bucket"
+
+func WithBucketRequired(ctx context.Context) context.Context {
+	if md, _ := metadata.FromOutgoingContext(ctx); len(md.Get(RequireBucketKey)) > 0 {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, RequireBucketKey, "true")
+}
+
+// BucketInodeKey carries the inode of the bucket (ShownInode) that the caller decided
+// a write for. CreateEntry, ObjectTransaction and AtomicRenameEntry answer as for
+// RequireBucketKey when the bucket at the path of the new entry has another one: it
+// was deleted and made again.
+// Older filers ignore it.
+const BucketInodeKey = "weed-bucket-inode"
+
+func WithBucketInode(ctx context.Context, inode uint64) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, BucketInodeKey, strconv.FormatUint(inode, 10))
+}
+
+// BucketInode returns what the caller that ctx serves sent as BucketInodeKey, or 0.
+func BucketInode(ctx context.Context) uint64 {
+	v := metadata.ValueFromIncomingContext(ctx, BucketInodeKey)
+	if len(v) == 0 {
+		return 0
+	}
+	inode, _ := strconv.ParseUint(v[0], 10, 64)
+	return inode
+}
+
+// BucketRequired reports whether the caller that ctx serves sent RequireBucketKey.
+func BucketRequired(ctx context.Context) bool {
+	v := metadata.ValueFromIncomingContext(ctx, RequireBucketKey)
+	return len(v) > 0 && v[0] == "true"
+}

@@ -211,9 +211,9 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		WarehouseLocation: warehouseLocation,
 	}
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(metadata, nil)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal view metadata")
+		h.writeRecordError(w, err, "failed to marshal view metadata")
 		return err
 	}
 
@@ -665,9 +665,9 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 	metadata.ModifiedAt = time.Now()
 	metadata.VersionToken = generateVersionToken()
 
-	metadataBytes, err := json.Marshal(metadata)
+	metadataBytes, err := marshalRecord(&metadata, target.storedMetadata)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal metadata")
+		h.writeRecordError(w, err, "failed to marshal metadata")
 		return err
 	}
 

@@ -1,6 +1,7 @@
 package localsink
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,17 +256,22 @@ func TestLocalSinkFolderReplacesLink(t *testing.T) {
 		t.Fatalf("run-005/model = %q, %v, want it untouched", got, err)
 	}
 
-	// a folder named too long to keep leaves its short name to the entry with that name
+	// the same under a name that is shortened in the backup
 	long := filepath.Join(sink.Dir, strings.Repeat("l", 300))
-	short := util.ToShortFileName(long)
-	if err := sink.CreateEntry(short, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}, nil); err != nil {
+	if err := sink.CreateEntry(long, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "run-005"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := sink.CreateEntry(long, folder, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(short); err != nil {
-		t.Fatalf("link %s after the long folder: %v, want it kept", filepath.Base(short), err)
+	if err := sink.CreateEntry(filepath.Join(long, "model"), file, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(util.ToShortFileName(long), "model")); err != nil || string(got) != "new" {
+		t.Fatalf("the file below the long name = %q, %v, want %q", got, err, "new")
+	}
+	if got, err := os.ReadFile(model); err != nil || string(got) != "old" {
+		t.Fatalf("run-005/model = %q, %v, want it untouched", got, err)
 	}
 }
 
@@ -414,5 +420,59 @@ func TestLocalIncrementalSinkWritesUnderReplacedLink(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(latest, "model")); err != nil || string(got) != "new" {
 		t.Fatalf("latest/model = %q, %v, want %q", got, err, "new")
+	}
+}
+
+func inlineFile(content string) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: "x", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(content))}}
+}
+
+func TestLocalSinkStoresUnderLongFolderNames(t *testing.T) {
+	for _, folder := range []string{strings.Repeat("d", 256), strings.Repeat("d", 300), strings.Repeat("k", 250) + ".versions", "a/" + strings.Repeat("\u00e9", 200) + "/b"} {
+		dir := t.TempDir()
+		sink := &LocalSink{Dir: dir}
+		if err := sink.CreateEntry(filepath.Join(dir, folder), &filer_pb.Entry{Name: "x", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, nil); err != nil {
+			t.Fatalf("create the folder: %v", err)
+		}
+		// names that differ only at the end stay apart
+		for _, key := range []string{folder + "/x", folder + "z/x"} {
+			if err := sink.CreateEntry(filepath.Join(dir, key), inlineFile(key), nil); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+		}
+		stored := filepath.Join(dir, toShortPath(filepath.FromSlash(folder+"/x")))
+		if content, err := os.ReadFile(stored); string(content) != folder+"/x" {
+			t.Fatalf("stored %q, %v", content, err)
+		}
+		if err := sink.DeleteEntry(filepath.Join(dir, folder, "x"), false, true, nil); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if _, err := os.Lstat(stored); !os.IsNotExist(err) {
+			t.Fatalf("still there after the delete: %v", err)
+		}
+	}
+}
+
+func TestLocalSinkTellsWhatIsInTheWay(t *testing.T) {
+	dir := t.TempDir()
+	sink := &LocalSink{Dir: dir}
+	for key, want := range map[string]error{"file/x": filer_pb.ErrParentIsFile, "folder": filer_pb.ErrExistingIsDirectory} {
+		for _, first := range []string{"file", "folder/x"} {
+			if err := sink.CreateEntry(filepath.Join(dir, first), inlineFile(first), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sink.CreateEntry(filepath.Join(dir, key), inlineFile("new"), nil); !errors.Is(err, want) {
+			t.Errorf("create %s: %v, want %v", key, err, want)
+		}
+	}
+	link := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: strings.Repeat("a/", 5000)}}
+	if err := sink.CreateEntry(filepath.Join(dir, "link"), link, nil); !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Errorf("create a link with a long target: %v", err)
+	}
+	// a directory of the sink that cannot be made is for the operator to repair
+	broken := &LocalSink{Dir: filepath.Join(dir, "file", "sink")}
+	if err := broken.CreateEntry(filepath.Join(broken.Dir, "a"), inlineFile("a"), nil); err == nil || errors.Is(err, filer_pb.ErrParentIsFile) {
+		t.Errorf("create in a sink without a directory: %v", err)
 	}
 }

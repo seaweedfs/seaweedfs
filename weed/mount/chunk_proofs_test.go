@@ -101,6 +101,10 @@ func proofHolder(ctx context.Context) (string, bool) {
 }
 
 func (f *proofFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	// A client of a filer that had this port before can still be retrying here.
+	if !strings.HasPrefix(req.GetPath(), "/dir/") {
+		return nil, status.Errorf(codes.NotFound, "no path %s here", req.GetPath())
+	}
 	f.assigns.Add(1)
 	fid := needle.NewFileId(3, f.cluster.assigned.Add(1), 0x637037d6).String()
 	resp := &filer_pb.AssignVolumeResponse{

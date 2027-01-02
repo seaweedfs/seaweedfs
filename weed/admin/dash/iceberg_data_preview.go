@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -383,7 +384,13 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if tooLarge {
 		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
-	return content, nil
+	return repl_util.DecryptContent(keyFiler{s}, content, entry)
+}
+
+type keyFiler struct{ s *AdminServer }
+
+func (f keyFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return f.s.WithFilerClient(fn)
 }
 
 func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want int) (*parquetPreviewRows, error) {
@@ -509,7 +516,7 @@ func (s *AdminServer) applyWorkerPreview(ctx context.Context, data *IcebergDataP
 	requestCtx, cancel := context.WithTimeout(ctx, workerPreviewTimeout)
 	defer cancel()
 
-	response, err := plugin.RequestObjectPreview(requestCtx, objectID, data.Format, rowLimit)
+	response, err := plugin.RequestObjectPreview(requestCtx, s.filerGroup, objectID, data.Format, rowLimit)
 	if err != nil {
 		data.PreviewError = fmt.Sprintf("Could not read this %s table: %v", data.Format, err)
 		return
@@ -530,15 +537,15 @@ func (s *AdminServer) applyWorkerPreview(ctx context.Context, data *IcebergDataP
 		data.Rows = append(data.Rows, cells)
 	}
 	data.TotalRecords = response.TotalRows
-	data.PreviewedBy = pluginWorkerForObject(plugin, objectID, data.Format)
+	data.PreviewedBy = pluginWorkerForObject(plugin, s.filerGroup, objectID, data.Format)
 	if int64(len(data.Rows)) < response.TotalRows {
 		data.PreviewNotes = append(data.PreviewNotes, fmt.Sprintf("Showing %d of %d rows.", len(data.Rows), response.TotalRows))
 	}
 }
 
 // pluginWorkerForObject names the worker that answered, for the page to show.
-func pluginWorkerForObject(p *plugin.Plugin, objectID []string, format string) string {
-	if observed, ok := p.Observations().GetFormat(objectID, format); ok {
+func pluginWorkerForObject(p *plugin.Plugin, filerGroup string, objectID []string, format string) string {
+	if observed, ok := p.Observations().GetFormat(filerGroup, objectID, format); ok {
 		return observed.WorkerID
 	}
 	return ""

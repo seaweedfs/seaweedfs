@@ -52,6 +52,7 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 							<thead>
 								<tr>
 									<th>Address</th>
+									<th>Filer Group</th>
 									<th>Version</th>
 									<th>Data Center</th>
 									<th>Rack</th>
@@ -67,6 +68,9 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 												{ filer.Address }
 												<i class="bi bi-box-arrow-up-right ms-1 text-muted"></i>
 											</a>
+										</td>
+										<td>
+											@FilerGroupLink(filer.FilerGroup, filer.FilerGroupPath)
 										</td>
 										<td>
 											<span class="badge bg-light text-dark">{ filer.Version }</span>
@@ -86,7 +90,7 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 										</td>
 										<td>
 											<div class="btn-group btn-group-sm" role="group">
-												<button type="button" class="btn btn-outline-secondary btn-sm" title="File Browser" data-action="open-filer" data-address={ filer.Address }>
+												<button type="button" class="btn btn-outline-secondary btn-sm" title="File Browser" data-action="open-filer" data-address={ filer.Address } data-group-path={ filer.FilerGroupPath }>
 													<i class="bi bi-folder2-open"></i>
 												</button>
 											</div>
@@ -132,15 +136,15 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 			
 			switch(action) {
 				case 'open-filer':
-					openFilerBrowser(address);
+					openFilerBrowser(address, button.getAttribute('data-group-path') || '');
 					break;
 			}
 		});
 	});
 	
-	function openFilerBrowser(address) {
+	function openFilerBrowser(address, groupPath) {
 		// Open file browser for specific filer
-		window.open((window.__BASE_PATH__ || '') + '/files?filer=' + encodeURIComponent(address), '_blank');
+		window.open((window.__BASE_PATH__ || '') + groupPath + '/files?filer=' + encodeURIComponent(address), '_blank');
 	}
 	
 	function exportFilers() {
@@ -150,20 +154,21 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 			if (cells.length > 1) {
 				return {
 					address: cells[0].textContent.trim(),
-					version: cells[1].textContent.trim(),
-					datacenter: cells[2].textContent.trim(),
-					rack: cells[3].textContent.trim(),
-					created: cells[4].textContent.trim()
+					group: cells[1].textContent.trim(),
+					version: cells[2].textContent.trim(),
+					datacenter: cells[3].textContent.trim(),
+					rack: cells[4].textContent.trim(),
+					created: cells[5].textContent.trim()
 				};
 			}
 			return null;
 		}).filter(row => row !== null);
 		
 		const csvContent = "data:text/csv;charset=utf-8," + 
-			"Address,Version,Data Center,Rack,Created At\n" +
-			rows.map(r => '"' + r.address + '","' + r.version + '","' + r.datacenter + '","' + r.rack + '","' + r.created + '"').join("\n");
+			"Address,Filer Group,Version,Data Center,Rack,Created At\n" +
+			rows.map(r => '"' + r.address + '","' + r.group.replaceAll('"', '""') + '","' + r.version + '","' + r.datacenter + '","' + r.rack + '","' + r.created + '"').join("\n");
 		
-		const encodedUri = encodeURI(csvContent);
+		const encodedUri = encodeURI(csvContent).replaceAll("#", "%23");
 		const link = document.createElement("a");
 		link.setAttribute("href", encodedUri);
 		link.setAttribute("download", "filers.csv");

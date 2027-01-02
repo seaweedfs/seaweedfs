@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"os"
 	"os/user"
 	"strconv"
 	"sync"
@@ -126,7 +127,7 @@ func hasAccess(callerUid, callerGid, fileUid, fileGid uint32, perm uint32, mask 
 		return true
 	}
 	if callerUid == 0 {
-		return mask&fuse.X_OK == 0 || perm&0o111 != 0
+		return mask&fuse.X_OK == 0 || perm&0o111 != 0 || os.FileMode(perm).IsDir()
 	}
 
 	if callerUid == fileUid {

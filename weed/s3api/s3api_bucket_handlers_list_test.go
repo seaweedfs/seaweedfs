@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -293,4 +294,39 @@ func TestListBucketsWithAuthListsNothingForAnonymous(t *testing.T) {
 	var result ListAllMyBucketsResult
 	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &result))
 	assert.Empty(t, result.Buckets.Bucket)
+}
+
+// The query of GET / decides which buckets are asked for, not what the caller may see.
+func TestListBucketsQueryDoesNotSteerAuthorization(t *testing.T) {
+	const member = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::team-*"},
+		{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::*","Condition":{"StringLike":{"s3:prefix":"team*"}}},
+		{"Effect":"Allow","Action":["s3:GetBucket*","s3:ListBucketVersions","s3:ListBucketMultipartUploads"],"Resource":"arn:aws:s3:::*"}]}`
+	engine := policy_engine.NewPolicyEngine()
+	require.NoError(t, engine.SetBucketPolicy("member", member))
+
+	f := &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
+		"/buckets": {
+			{Name: "team-docs", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			{Name: "teamless", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		},
+	}}
+	s3a := newBucketDeleteTestServer(t, f, false)
+	s3a.iam.isAuthEnabled = true
+	s3a.iam.iamPolicyEngine = engine
+	identity := &Identity{Name: "member", PolicyNames: []string{"member"}}
+	anonymous := &Identity{Name: s3_constants.AccountAnonymousId, Account: &AccountAnonymous, PolicyNames: []string{"member"}}
+
+	for _, query := range []string{"", "?location", "?versioning", "?tagging", "?acl", "?policy", "?versions", "?uploads", "?prefix=team"} {
+		req := httptest.NewRequest(http.MethodGet, "/"+query, nil)
+		assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(req, anonymous, s3_constants.ACTION_LIST), query)
+
+		rec := httptest.NewRecorder()
+		s3a.ListBucketsHandler(rec, req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity)))
+		require.Equal(t, http.StatusOK, rec.Code, query)
+		var result ListAllMyBucketsResult
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &result), query)
+		require.Len(t, result.Buckets.Bucket, 1, query)
+		assert.Equal(t, "team-docs", result.Buckets.Bucket[0].Name, query)
+	}
 }
