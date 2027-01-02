@@ -941,10 +941,21 @@ func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 // no change of the directory, so it is not for what gets saved.
 func (wfs *WFS) shownDirTime(inode uint64) (t time.Time, ok bool) {
 	t, ok = wfs.dirMtimeOverlay(inode)
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
 	if wfs.dirTimesFrom.After(t) {
 		return wfs.dirTimesFrom, true
 	}
 	return t, ok
+}
+
+// startDirTimes sets dirTimesFrom, once, before the mount serves requests.
+func (wfs *WFS) startDirTimes() {
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if wfs.option.NfsExport && wfs.dirTimesFrom.IsZero() {
+		wfs.dirTimesFrom = time.Now()
+	}
 }
 
 // inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of

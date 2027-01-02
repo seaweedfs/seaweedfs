@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -354,5 +355,16 @@ func TestOwnChangeMovesPastTheStartOfTheMount(t *testing.T) {
 	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
 	if attr := dirAttr(t, wfs, dir); !movedSince(attr, wfs.dirTimesFrom.Add(1)) {
 		t.Fatalf("the directory shows mtime %d ctime %d, want it past %d", attr.Mtime, attr.Ctime, wfs.dirTimesFrom.Unix())
+	}
+}
+
+// The process that takes a mount over serves it before its background tasks start.
+func TestDirectoryTimesStartWithTheTakeover(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	started := time.Now()
+	wfs.importOverlays(&handoverImport{identity: &hpb.Identity{}})
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, started) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want the takeover at %d", attr.Mtime, attr.Ctime, started.Unix())
 	}
 }

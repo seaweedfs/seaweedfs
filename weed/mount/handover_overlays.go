@@ -81,6 +81,7 @@ func (wfs *WFS) importOverlays(imp *handoverImport) {
 		wfs.dirMtimeMap[r.Inode] = time.Unix(0, r.UnixNanos)
 	}
 	wfs.dirMtimeMu.Unlock()
+	wfs.startDirTimes() // requests come before StartBackgroundTasks
 	if len(imp.removedDirs) > 0 {
 		wfs.removedDirMu.Lock()
 		if wfs.removedDirs == nil {
