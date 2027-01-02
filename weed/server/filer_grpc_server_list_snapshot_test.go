@@ -96,6 +96,22 @@ func TestPingTellsUpToWhereTheLogIsComplete(t *testing.T) {
 	if resp := ping(); resp.LogCompleteTsNs < inFlightTsNs {
 		t.Errorf("complete up to %d when the change at %d is done", resp.LogCompleteTsNs, inFlightTsNs)
 	}
+
+	// A peer that has fallen behind can have changes in the store that it has yet to log. A
+	// listing goes on without it after a while, but this does not.
+	ma := filer.NewMetaAggregator(f, "self:8888", nil)
+	f.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	peer := pb.ServerAddress("peer:8888")
+	ma.TrackPeerForTesting(peer)
+	if resp := ping(); resp.LogCompleteTsNs != 1 {
+		t.Errorf("complete up to %d with a peer that has said nothing yet", resp.LogCompleteTsNs)
+	}
+	peerTsNs := time.Now().Add(-time.Hour).UnixNano()
+	ma.ReportPeerWatermarksForTesting(peer, peerTsNs, peerTsNs)
+	if resp := ping(); resp.LogCompleteTsNs != peerTsNs {
+		t.Errorf("complete up to %d, and the peer has come to %d", resp.LogCompleteTsNs, peerTsNs)
+	}
 }
 
 // A peer on the same store commits writes this filer does not track in

@@ -116,6 +116,18 @@ func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 	return snapshotTsNs
 }
 
+// logCompleteTsNs is the position that the metadata log has every change up to, for
+// someone who deletes what the log does not have. So another filer that has fallen behind
+// holds it back for as long as it is one, and not only for a while as with a listing. It
+// is never 0, which is the answer of a filer that does not know it.
+func (fs *FilerServer) logCompleteTsNs() int64 {
+	completeTsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.Now().UnixNano())
+	if ma := fs.filer.MetaAggregator; ma != nil {
+		completeTsNs = ma.ClaimThrough(min(completeTsNs, ma.PeerLowWatermarkTsNs()))
+	}
+	return max(completeTsNs, 1)
+}
+
 func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) (err error) {
 
 	glog.V(4).Infof("ListEntries %v", req)

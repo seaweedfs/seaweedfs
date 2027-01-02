@@ -103,7 +103,7 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	}
 	if req.WithLogTsNs {
 		resp.LogTsNs = fs.filer.LogReachedTsNs()
-		resp.LogCompleteTsNs = fs.listSnapshotTsNs(fs.filer.Now().UnixNano())
+		resp.LogCompleteTsNs = fs.logCompleteTsNs()
 	}
 	// Empty target is a self-liveness probe. In compatibility mode it remains
 	// available without a bearer; require-token enforcement runs before this
