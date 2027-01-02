@@ -194,6 +194,20 @@ type ConflictRefusingOnRequestStore interface {
 	RefusesConflictsOnRequest() bool
 }
 
+type lockedReadKey struct{}
+
+// WithLockedRead asks that an entry looked up under ctx stays as it is until the
+// store transaction of ctx ends. A store that cannot lock what it reads (SELECT
+// ... FOR UPDATE) looks it up as usual.
+func WithLockedRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lockedReadKey{}, true)
+}
+
+// LockedRead reports whether ctx carries WithLockedRead.
+func LockedRead(ctx context.Context) bool {
+	return ctx.Value(lockedReadKey{}) != nil
+}
+
 type conflictsRefusedKey struct{}
 
 // WithConflictsRefused asks that a transaction begun under ctx refuse a
@@ -249,6 +263,20 @@ type ExpiredLeftoverStore interface {
 	// RemoveExpiredLeftover removes what is left of the entry at fullpath
 	// once its row is gone, and reports whether there was anything.
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
+}
+
+type updateOnlyKey struct{}
+
+// WithUpdateOnly has the update of an entry that another filer on the store has
+// renamed or deleted since it was read fail with ErrNotFound, if the store can
+// tell, and not store the entry again.
+func WithUpdateOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, updateOnlyKey{}, true)
+}
+
+// IsUpdateOnly reports whether ctx is from WithUpdateOnly.
+func IsUpdateOnly(ctx context.Context) bool {
+	return ctx.Value(updateOnlyKey{}) == true
 }
 
 // OverwritingStore is implemented by a store without transactions whose

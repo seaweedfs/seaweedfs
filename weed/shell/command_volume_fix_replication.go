@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -107,6 +108,8 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	ewg := NewErrorWaitGroup(*maxParallelization)
+	var passErr error // of the last pass: each pass tries again what the one before left
+	defer func() { err = errors.Join(passErr, err) }()
 	underReplicatedVolumeIdsCount := 1
 	for underReplicatedVolumeIdsCount > 0 {
 		fixedVolumeReplicas := map[string]int{}
@@ -209,9 +212,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 				return err
 			})
 		}
-		if err := ewg.Wait(); err != nil {
-			return err
-		}
+		passErr = ewg.Wait()
 
 		if !*applyChanges {
 			break
@@ -498,22 +499,24 @@ func (c *commandVolumeFixReplication) deleteOneVolume(commandEnv *CommandEnv, wr
 					continue
 				}
 				if checkErr != nil {
+					err = errors.Join(err, fmt.Errorf("surplus replica of volume %d on %s is not deleted: %w", replica.info.Id, replica.location.dataNode.Id, checkErr))
 					break
 				}
 			}
 
 			// Surplus replica being trimmed; keep the remote object since other
 			// replicas of the same .vif still reference it.
-			if err := deleteVolume(context.Background(), commandEnv.option.GrpcDialOption, needle.VolumeId(replica.info.Id),
-				pb.NewServerAddressFromDataNode(replica.location.dataNode), false, false, true); err != nil {
-				fmt.Fprintf(writer, "deleting volume %d from %s : %v", replica.info.Id, replica.location.dataNode.Id, err)
+			if deleteErr := deleteVolume(context.Background(), commandEnv.option.GrpcDialOption, needle.VolumeId(replica.info.Id),
+				pb.NewServerAddressFromDataNode(replica.location.dataNode), false, false, true); deleteErr != nil {
+				fmt.Fprintf(writer, "deleting volume %d from %s : %v\n", replica.info.Id, replica.location.dataNode.Id, deleteErr)
+				err = errors.Join(err, fmt.Errorf("surplus replica of volume %d on %s is not deleted: %w", replica.info.Id, replica.location.dataNode.Id, deleteErr))
 			} else {
 				deleted++
 			}
 			break
 		}
 	}
-	return deleted, nil
+	return deleted, err
 }
 
 // verifyTrim checks that deleting doomed loses nothing. A positive uncovered

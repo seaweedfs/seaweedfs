@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"math"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -683,6 +684,53 @@ func TestDurableDeleteSyncsAfterUnsyncedDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, size)
 	require.Equal(t, 1, counting.syncCount, "an earlier unsynced delete must still be flushed before a durable ack")
+}
+
+func TestDeleteAppendedByKeepsALaterWrite(t *testing.T) {
+	v, counting := newCountingVolume(t)
+	appendedAt := func() uint64 {
+		v.dataFileAccessLock.RLock()
+		defer v.dataFileAccessLock.RUnlock()
+		return v.lastAppendAtNs
+	}
+
+	_, _, _, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
+	require.NoError(t, err)
+	compared := appendedAt()
+	_, _, _, err = v.writeNeedle2(fixedNeedle(1, "rewritten"), true, false, false)
+	require.NoError(t, err)
+	rewritten := appendedAt()
+
+	for _, fsync := range []bool{false, true} {
+		size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), compared, fsync)
+		require.NoError(t, err)
+		require.Zero(t, size)
+		nv, found := v.nm.Get(types.Uint64ToNeedleId(1))
+		require.True(t, found && !nv.Size.IsDeleted(), "a write after the comparison must stay")
+	}
+	require.Equal(t, 1, counting.syncCount, "with fsync, earlier deletes are synced though the needle is kept")
+
+	size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), rewritten, false)
+	require.NoError(t, err)
+	require.NotZero(t, size)
+}
+
+func TestDeleteAppendedByKeepsANeedleWithoutAppendTime(t *testing.T) {
+	for _, version := range []needle.Version{needle.Version1, needle.Version2} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, version, 0, 0)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+		_, _, _, err = v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
+		require.NoError(t, err)
+
+		size, err := v.syncDeleteAppendedBy(fixedNeedle(1, ""), math.MaxUint64, false)
+		require.NoError(t, err)
+		require.Zero(t, size, "version %d", version)
+		size, err = v.syncDelete(fixedNeedle(1, ""), false)
+		require.NoError(t, err)
+		require.NotZero(t, size, "version %d", version)
+	}
 }
 
 func TestAsyncRequestAppendRefusesAfterChannelClosed(t *testing.T) {

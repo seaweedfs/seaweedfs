@@ -25,8 +25,9 @@ import (
 // missing chunks, or refuses while the base is gone (rewritten since, the record
 // may be there under new ids). Only resend_checked in its reply says it did: a
 // filer without the check stored nothing, and the record is given up as before.
-// When no attempt gets an answer the flush fails and the handle keeps the
-// record: its next flush sends it again.
+// When no attempt gets an answer the handle keeps the record. The flush goes on
+// as one without an append does, and sends it again, and so does the next flush
+// if this one fails.
 //
 // A filer that says it got no lock stored nothing: what follows such an answer
 // alone is not a resend but the first send again, over the file as it is then.
@@ -34,9 +35,15 @@ import (
 // An append that names its offset (see appendUnlessThere) names it in every send,
 // so that none of them is stored elsewhere, until the filer refuses it.
 
+// appendResendAttempts is how often a record is sent at most before the handle's
+// locks are released for a while.
 const appendResendAttempts = 8
 
 var appendResendPause = 100 * time.Millisecond // doubles up to 20 times this
+
+// errAppendUnanswered is part of the error of an append that no filer answered: the
+// handle keeps the record, and the flush can be tried again.
+var errAppendUnanswered = errors.New("no answer")
 
 // keptAppend is a record a flush kept with its outcome unknown: the base it was
 // first sent over, its first chunk, and the error of its last send.
@@ -133,13 +140,13 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			return nil, true, err
 		}
 		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
-			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
 		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
 		select {
 		case <-time.After(pause):
 		case <-ctx.Done():
-			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+			return nil, true, fmt.Errorf("%w after %d attempts: %w", errAppendUnanswered, attempt, err)
 		}
 		if pause *= 2; pause > 20*appendResendPause {
 			pause = 20 * appendResendPause

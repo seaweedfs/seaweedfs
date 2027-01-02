@@ -606,7 +606,7 @@ async function deleteS3TablesBucket() {
 function s3tBucketDeleted(modal, data) {
     modal.hide();
     if (data.users_with_permissions?.length) {
-        offerToRemoveBucketPermissions(data.bucket, data.users_with_permissions);
+        offerToRemoveBucketPermissions([data]);
         return;
     }
     showAlertThenReload(data.warning ? `${data.message}. ${data.warning}` : data.message, data.warning ? 'warning' : 'success');

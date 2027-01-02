@@ -42,6 +42,7 @@ type Volume struct {
 	ioUnavailableError string
 	noWriteLock        sync.RWMutex
 	hasRemoteFile      atomic.Bool // if the volume is tiered: data lives in a remote backend
+	datCreated         bool        // the load found no .dat and created it
 	closed             atomic.Bool // set by doClose, after which this volume is never loaded again
 	MemoryMapMaxSizeMb uint32
 

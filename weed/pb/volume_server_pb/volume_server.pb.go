@@ -187,6 +187,7 @@ type BatchDeleteRequest struct {
 	SkipCookieCheck  bool                   `protobuf:"varint,2,opt,name=skip_cookie_check,json=skipCookieCheck,proto3" json:"skip_cookie_check,omitempty"`
 	Fsync            bool                   `protobuf:"varint,3,opt,name=fsync,proto3" json:"fsync,omitempty"`
 	SkipReplicaCheck bool                   `protobuf:"varint,4,opt,name=skip_replica_check,json=skipReplicaCheck,proto3" json:"skip_replica_check,omitempty"` // the caller updates the other copies itself
+	AppendedByNs     uint64                 `protobuf:"varint,5,opt,name=appended_by_ns,json=appendedByNs,proto3" json:"appended_by_ns,omitempty"`             // keep a needle appended after this time, a later write; 0 = delete any
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -247,6 +248,13 @@ func (x *BatchDeleteRequest) GetSkipReplicaCheck() bool {
 		return x.SkipReplicaCheck
 	}
 	return false
+}
+
+func (x *BatchDeleteRequest) GetAppendedByNs() uint64 {
+	if x != nil {
+		return x.AppendedByNs
+	}
+	return 0
 }
 
 type BatchDeleteResponse struct {
@@ -7492,12 +7500,13 @@ const file_volume_server_proto_rawDesc = "" +
 	"\x13volume_server.proto\x12\x10volume_server_pb\x1a\fremote.proto\"O\n" +
 	"\x11VolumeServerState\x12 \n" +
 	"\vmaintenance\x18\x01 \x01(\bR\vmaintenance\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\rR\aversion\"\x9f\x01\n" +
+	"\aversion\x18\x02 \x01(\rR\aversion\"\xc5\x01\n" +
 	"\x12BatchDeleteRequest\x12\x19\n" +
 	"\bfile_ids\x18\x01 \x03(\tR\afileIds\x12*\n" +
 	"\x11skip_cookie_check\x18\x02 \x01(\bR\x0fskipCookieCheck\x12\x14\n" +
 	"\x05fsync\x18\x03 \x01(\bR\x05fsync\x12,\n" +
-	"\x12skip_replica_check\x18\x04 \x01(\bR\x10skipReplicaCheck\"O\n" +
+	"\x12skip_replica_check\x18\x04 \x01(\bR\x10skipReplicaCheck\x12$\n" +
+	"\x0eappended_by_ns\x18\x05 \x01(\x04R\fappendedByNs\"O\n" +
 	"\x13BatchDeleteResponse\x128\n" +
 	"\aresults\x18\x01 \x03(\v2\x1e.volume_server_pb.DeleteResultR\aresults\"\x83\x01\n" +
 	"\fDeleteResult\x12\x17\n" +

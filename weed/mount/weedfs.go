@@ -279,6 +279,13 @@ type WFS struct {
 	attrValidSec      uint64                     // kernel FUSE attr cache TTL in seconds
 	dirIdleEvict      time.Duration
 
+	// peerDirTimes is dirMtimeMap by path, for directories that others changed
+	// while the kernel did not hold them (touchDirForPeer). Under dirMtimeMu.
+	peerDirTimes map[util.FullPath]time.Time
+	// movedDirs are the latest renames of directories applied here ahead of
+	// the log, oldest first (noteDirRename). Under dirMtimeMu.
+	movedDirs []dirRename
+
 	// dirTimes saves the new times of changed directories to the filer in the
 	// background; nil for a WFS not made by NewSeaweedFileSystem.
 	dirTimes *dirTimes
@@ -1491,6 +1498,13 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		}
 	}
 	parent, _ := invalidation.Path.DirAndName()
+	if wfs.option.NfsExport && !wfs.ownEvent(invalidation) && changesListing(invalidation) {
+		// Before the notify, so the kernel finds the new times when it asks again.
+		wfs.touchDirForPeer(util.FullPath(parent), invalidation.TsNs)
+	}
+	if invalidation.RenamedTo != "" {
+		wfs.movePeerDirTime(invalidation.Path, invalidation.RenamedTo)
+	}
 	wfs.invalidateKernelDirListing(util.FullPath(parent))
 	if invalidation.WasDirectory && invalidation.Entry == nil {
 		// A directory made at the name since can list a row the event took out.
@@ -1678,6 +1692,12 @@ func (wfs *WFS) madeAfterRename(rename meta_cache.EntryInvalidation, replaced ui
 // renameUnhandled runs when the event of a rename has found nothing open at the
 // old name, before the name moves. A hook for tests.
 var renameUnhandled = func() {}
+
+// changesListing reports an event that gives a name in a directory to a file or
+// takes it from one, as opposed to a change of the file that has the name.
+func changesListing(invalidation meta_cache.EntryInvalidation) bool {
+	return invalidation.Entry == nil || invalidation.Replaced == nil || replacedByAnotherFile(invalidation.Entry, invalidation.Replaced)
+}
 
 // invalidateKernelEntry drops the kernel's cached lookup of path, so its next
 // use of the name asks again. Called from the invalidation worker with no

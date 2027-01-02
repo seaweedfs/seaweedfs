@@ -351,6 +351,10 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		wfs.moveRenamedLocally(oldPath, newPath, &filer_pb.EventNotification{NewEntry: moved}, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
+		if source.IsDirectory {
+			wfs.noteDirRename(oldPath, newPath, moved.GetCommitTsNs())
+		}
+		wfs.movePeerDirTime(oldPath, newPath)
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
 	if source.IsDirectory {
@@ -448,6 +452,7 @@ func (wfs *WFS) moveRenamedBelow(ctx context.Context, oldDir, newDir util.FullPa
 		}
 		wfs.moveRenamedLocally(path, newPath, &filer_pb.EventNotification{NewEntry: entry}, known.inode, newDir, newPathLock, entry.GetCommitTsNs())
 	}
+	wfs.movePeerDirTimesBelow(oldDir, newDir, below)
 	for _, dir := range append(dirs, oldDir) {
 		wfs.purgeDirectoryCache(dir)
 	}
@@ -498,6 +503,8 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 				return
 			}
 		}
+		wfs.noteDirRename(path, removal.RenamedTo, removal.TsNs)
+		wfs.movePeerDirTime(path, removal.RenamedTo)
 		path, replayTsNs = removal.RenamedTo, removal.TsNs
 	}
 }
@@ -1520,6 +1527,10 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}
 	}
+	if stored.GetIsDirectory() {
+		wfs.noteDirRename(oldPath, newPath, tsNs)
+	}
+	wfs.movePeerDirTime(oldPath, newPath)
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	// Without the file's inode only the move tells which file was renamed, and
 	// the name can have changed hands since it was looked up. A forgotten inode
@@ -1602,6 +1613,13 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		}
 		// invalidate attr and data
 		// wfs.fuseServer.InodeNotify(sourceInode, 0, -1)
+		if stored.GetIsDirectory() {
+			// A change that another client made in it before can have its event
+			// still to come. That has the old name, where nothing is found any
+			// more, and the kernel would keep the listing from before the change.
+			// Not waited for: the rename may hold up a listing that is being read.
+			go wfs.invalidateKernelListingsOf(wfs.inodeToPath.InodesOf(newPath))
+		}
 	}
 	if targetInode != 0 {
 		// invalidate attr and data

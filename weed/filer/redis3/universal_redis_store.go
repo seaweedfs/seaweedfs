@@ -143,6 +143,9 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	if updated {
 		return nil
 	}
+	if filer.IsUpdateOnly(ctx) {
+		return filer_pb.ErrNotFound
+	}
 
 	// The value expired since the caller read it, and a lookup or listing may
 	// have taken its name out of the directory since. The name is listed before

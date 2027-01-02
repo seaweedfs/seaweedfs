@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -544,11 +545,15 @@ func renamedHere(t *testing.T, wfs *WFS, from, to util.FullPath, number uint64, 
 	dir, name := from.DirAndName()
 	newDir, newName := to.DirAndName()
 	now := time.Now().UnixNano()
+	mode := os.FileMode(0o755)
+	if isDirectory {
+		mode |= os.ModeDir
+	}
 	answer := &filer_pb.StreamRenameEntryResponse{Directory: dir, TsNs: now, EventNotification: &filer_pb.EventNotification{
 		OldEntry: &filer_pb.Entry{Name: name, IsDirectory: isDirectory},
 		NewEntry: &filer_pb.Entry{
 			Name: newName, IsDirectory: isDirectory, CommitTsNs: now,
-			Attributes: &filer_pb.FuseAttributes{Inode: number, Mtime: 1, Crtime: 1},
+			Attributes: &filer_pb.FuseAttributes{Inode: number, FileMode: uint32(mode), Mtime: 1, Crtime: 1},
 		},
 		NewParentPath: newDir,
 	}}

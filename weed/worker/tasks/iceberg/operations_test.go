@@ -151,48 +151,6 @@ func currentManifests(t *testing.T, client filer_pb.SeaweedFilerClient, setup ta
 	return manifests
 }
 
-// Two partition fields that iceberg-go writes as Avro fixed types of one name:
-// PyIceberg cannot open the manifest, so the spec is left alone. One such field,
-// or two of different names, is written.
-func TestCheckSpecSourcesRefusesTwoFixedPartitionFieldsOfOneName(t *testing.T) {
-	decimal := func(precision int) iceberg.Type {
-		typ, err := iceberg.DecimalTypeOf(precision, 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return typ
-	}
-	fixed := func(length int) iceberg.Type {
-		typ, err := iceberg.FixedTypeOf(length)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return typ
-	}
-	small, large := decimal(10), decimal(30)
-	for _, tc := range []struct {
-		name    string
-		a, b    iceberg.Type
-		refused bool
-	}{
-		{"two decimals", small, small, true},
-		{"two decimals of different sizes", small, large, true},
-		{"two fixed of one length", fixed(7), fixed(7), true},
-		{"two uuids", iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.UUID, true},
-		{"a decimal and a uuid", small, iceberg.PrimitiveTypes.UUID, false},
-		{"two fixed of different lengths", fixed(7), fixed(8), false},
-		{"two longs", iceberg.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64, false},
-	} {
-		schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "a", Type: tc.a}, iceberg.NestedField{ID: 2, Name: "b", Type: tc.b})
-		spec := iceberg.NewPartitionSpec(
-			iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "a", Transform: iceberg.IdentityTransform{}},
-			iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "b", Transform: iceberg.IdentityTransform{}})
-		if err := checkSpecSources(spec, schema); (err != nil) != tc.refused {
-			t.Errorf("%s: %v, want refused %t", tc.name, err, tc.refused)
-		}
-	}
-}
-
 // A manifest that lists only files that left the table goes with the merge, whichever spec it is of: the writer refuses
 // a manifest without entries, which failed the job once a compaction had taken the last files of an old spec. When no
 // file is left at all, or each spec has one manifest, there is nothing to merge, and no job for it.

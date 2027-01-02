@@ -382,6 +382,101 @@ func TestLinkEntryOnAFilerThatLagsBehind(t *testing.T) {
 	}
 }
 
+// The filer that passes a link on hears of the file and then of its new name.
+// It answers once it has both: until then a delete of the old name would be that
+// of the last one, and take the chunks.
+func TestForwardedLinkIsAnsweredWithItsNewName(t *testing.T) {
+	swapNotificationQueue(t, &captureQueue{})
+	var stores []*replayedStore
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		store := &replayedStore{FilerStore: newMapStore(t)}
+		stores = append(stores, store)
+		fs.filer.Store = filer.NewFilerStoreWrapper(store)
+		filer.CountLinksForTesting(fs.filer)
+		fs.filer.Signature = int32(len(stores))
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links", fileId: needle.NewFileId(3, 1, 1).String()}
+
+	x, b := r.nameOwnedBy("x", c.addrB), r.nameOwnedBy("b", c.addrB)
+	attributes := raceFileAttributes()
+	attributes.Inode = 77
+	for _, addr := range ring {
+		if err := r.create(addr, &filer_pb.Entry{Name: x, Attributes: attributes, Chunks: raceChunk(r.fileId)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stores[1].replay = func(_ context.Context, entry *filer.Entry) {
+		if entry.Name() != b {
+			return
+		}
+		replayed := *entry
+		ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs-1, 0)
+		time.AfterFunc(200*time.Millisecond, func() {
+			if err := c.fsA.filer.Store.InsertEntry(context.Background(), &replayed); err != nil {
+				t.Error(err)
+			}
+			ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs, 0)
+		})
+	}
+
+	if resp, err := r.linkEntry(c.addrA, 77, x, b); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+		t.Fatalf("link: %v %v", resp, err)
+	}
+	if _, err := r.lookup(c.addrA, b); err != nil {
+		t.Errorf("the link is answered by a filer that does not have the new name: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // the replay above
+}
+
+// Where a third filer stored the new name, its event is the one to wait for, and
+// not that every filer reports what it has logged until now.
+func TestForwardedLinkWaitsForTheFilerOfItsNewName(t *testing.T) {
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t))
+		fs.filer.Signature = 1
+	})
+	third := pb.ServerAddress("127.0.0.1:1")
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB, third})
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	ma.TrackPeerForTesting(third)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+	newPath := util.NewFullPath(r.dir, r.nameOwnedBy("b", third))
+
+	linkId, now := filer.NewHardLinkId(), time.Now().UnixNano()
+	ma.ReportPeerWatermarksForTesting(c.addrB, now, 0)
+	ma.ReportPeerWatermarksForTesting(third, now, 0)
+	time.AfterFunc(100*time.Millisecond, func() {
+		if err := c.fsA.filer.Store.InsertEntry(context.Background(), &filer.Entry{FullPath: newPath, HardLinkId: linkId, HardLinkCounter: 2}); err != nil {
+			t.Error(err)
+		}
+		ma.ReportPeerWatermarksForTesting(third, now+1, 0)
+	})
+
+	start := time.Now()
+	c.fsA.awaitLinkEvents(context.Background(), c.addrB, newPath,
+		&filer_pb.UpdateEntryResponse{LogTsNs: now, LogSignature: 2},
+		&filer_pb.CreateEntryResponse{LogSignature: 3, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			TsNs:              now + 1,
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{HardLinkId: linkId}},
+		}})
+	if took := time.Since(start); took > ownerEventsCatchUpCap/2 {
+		t.Errorf("waited %v", took)
+	}
+	if _, err := c.fsA.filer.Store.FindEntry(context.Background(), newPath); err != nil {
+		t.Errorf("answered without the new name: %v", err)
+	}
+}
+
 // The owner of a link keeps its own store, and has an older copy of the file, or
 // none, when the link is passed on right after a write.
 func TestForwardedLinkWaitsForTheLatestContent(t *testing.T) {

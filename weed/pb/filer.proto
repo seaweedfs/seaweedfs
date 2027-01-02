@@ -770,6 +770,9 @@ message AtomicRenameEntryRequest {
     // Fail with FailedPrecondition, before anything moves, if the source, an
     // entry below it or the target is under S3 Object Lock or write-once.
     bool refuse_object_locked = 10;
+    // Fail with FailedPrecondition, before anything moves, unless the source
+    // meets it. The entry that is checked is the one that moves.
+    WriteCondition source_condition = 12;
 }
 
 message AtomicRenameEntryResponse {

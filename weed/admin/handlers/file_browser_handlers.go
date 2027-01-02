@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -115,6 +116,8 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Path)
+
 	// Delete file via filer
 	err := h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.DoRemove(context.Background(), client, path.Dir(request.Path), path.Base(request.Path), true, true, false, false, nil)
@@ -124,7 +127,11 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "File deleted successfully"})
+	response := map[string]interface{}{"message": "File deleted successfully"}
+	if deleted := h.adminServer.DeletedBucketFolders(r.Context(), slices.Collect(maps.Values(buckets))...); len(deleted) > 0 {
+		response["buckets"] = deleted
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // DeleteMultipleFiles handles multiple file deletion API requests
@@ -150,7 +157,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 		}
 	}
 
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Paths...)
 	var deletedCount int
+	var deletedBuckets []string
 	var failedCount int
 	var errors []string
 
@@ -165,6 +174,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 			errors = append(errors, fmt.Sprintf("%s: %v", p, err))
 		} else {
 			deletedCount++
+			if bucket, ok := buckets[p]; ok {
+				deletedBuckets = append(deletedBuckets, bucket)
+			}
 		}
 	}
 
@@ -180,6 +192,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 	}
 
 	if deletedCount > 0 {
+		if deleted := h.adminServer.DeletedBucketFolders(r.Context(), deletedBuckets...); len(deleted) > 0 {
+			response["buckets"] = deleted
+		}
 		if failedCount == 0 {
 			response["message"] = fmt.Sprintf("Successfully deleted %d item(s)", deletedCount)
 		} else {
