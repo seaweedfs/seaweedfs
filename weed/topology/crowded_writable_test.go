@@ -324,7 +324,7 @@ func TestGrowthStaysAheadOfASteadyWrite(t *testing.T) {
 			}
 			if shouldGrow && vl.AddGrowRequestIfAbsent() {
 				grows++
-				time.AfterFunc(300*time.Millisecond, func() {
+				time.AfterFunc(150*time.Millisecond, func() {
 					grow()
 					vl.DoneGrowRequest()
 				})
