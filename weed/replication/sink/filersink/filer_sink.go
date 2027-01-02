@@ -1291,7 +1291,9 @@ func (fs *FilerSink) oldNameReused(key string, existing, moved *filer_pb.Entry) 
 	if !ok || !existing.IsDirectory && getEntryMtimeNs(existing) <= getEntryMtimeNs(moved) {
 		return false, nil
 	}
-	if !existing.IsDirectory && existing.GetAttributes().GetCrtime() != moved.GetAttributes().GetCrtime() {
+	// The target keeps the creation time of a file that is written over, so the
+	// moved file can have another one there.
+	if !existing.IsDirectory && existing.GetAttributes().GetCrtime() != moved.GetAttributes().GetCrtime() && !destinationMatchesReference(existing, moved) {
 		return true, nil
 	}
 	live, err := fs.sourceEntry(sourcePath)

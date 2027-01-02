@@ -759,6 +759,16 @@ func TestRotatedFileKeepsItsContent(t *testing.T) {
 			require.Equal(t, []string{moveChunk("x", 0).FileId}, target.sourcesAt("/dst/log"))
 		})
 	}
+	t.Run("written over an older file on the target", func(t *testing.T) {
+		dated := numbered(sourceFile("old", 50, 50, "ab"), 5)
+		target, fs := newMoveCluster(t, liveAt(dated))
+		onTarget := copyOf(sourceFile("log", 100, 100, "ab"))
+		onTarget.Attributes.Crtime = 10
+		target.put("/dst", onTarget)
+		require.NoError(t, fs.MoveEntry("/dst/log", "/dst/old", numbered(sourceFile("log", 50, 50, "ab"), 5), dated, nil))
+		require.Nil(t, target.at("/dst/log"), "the old name stayed")
+		require.NotNil(t, target.at("/dst/old"))
+	})
 	t.Run("folder", func(t *testing.T) {
 		target, fs := newMoveCluster(t, source)
 		target.put("/dst", live["d"])
