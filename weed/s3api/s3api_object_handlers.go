@@ -1244,7 +1244,12 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		if filer.FileSize(objectEntryForSSE) > 0 {
+		if totalSize := filer.FileSize(objectEntryForSSE); totalSize > 0 {
+			if endOffset < startOffset {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+				return
+			}
 			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
 		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
