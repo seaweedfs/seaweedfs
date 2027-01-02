@@ -255,6 +255,7 @@ struct swvfs_inode {
 	bool told;
 	u64 save_count;
 	bool fetched; /* the times are from the daemon, and not of a write here */
+	struct mutex flock_lock; /* see seaweedvfs_flock */
 };
 static struct kmem_cache *swvfs_inode_cachep;
 
@@ -3317,6 +3318,38 @@ static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* A distributed lock is a coherence point, not just mutual exclusion:
+ * lock-mediated applications expect acquire -> read to see everything the
+ * previous holder wrote before its unlock. WRITE upcalls are write-through to
+ * the daemon, but the daemon publishes staged data to the filer only on FLUSH —
+ * so flush before releasing, making our writes visible to the next holder. Not
+ * gated on this file's FMODE_WRITE (unlike close's flush): the lock fd is often
+ * read-only — flock(1) opens O_RDONLY while the writes went through another fd —
+ * and the daemon's buffer is per-path, so flush is a no-op when nothing is
+ * staged. A failed flush still releases (a held-forever lock is worse;
+ * durability remains fsync's contract). */
+static void swvfs_flush_before_unlock(struct file *file)
+{
+	struct swvfs_request *r =
+		swvfs_req_from_dentry(SWVFS_OP_FLUSH, file->f_path.dentry);
+	int err;
+
+	if (IS_ERR(r)) {
+		err = PTR_ERR(r);
+	} else {
+		r->si = SWVFS_I(file_inode(file));
+		r->req.expected_ino = file_inode(file)->i_ino;
+		err = swvfs_send_save(r);
+		swvfs_free_req(r);
+	}
+	if (err)
+		pr_warn_ratelimited("seaweedvfs: pre-unlock flush failed: %d\n",
+				    err);
+}
+
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl,
+				bool granted);
+
 /* Distributed advisory locks (flock + fcntl POSIX byte-range): route the lock
  * through the daemon to the filer's lock service so it is honoured across
  * mounts, then mirror it into the VFS's local lock state so the kernel releases
@@ -3329,37 +3362,6 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 {
 	bool unlock = SWVFS_FL_IS_UNLOCK(fl);
 	u32 type = unlock ? 3 : (SWVFS_FL_IS_READ(fl) ? 1 : 2);
-
-	/* A distributed lock is a coherence point, not just mutual exclusion:
-	 * lock-mediated applications expect acquire -> read to see everything
-	 * the previous holder wrote before its unlock. WRITE upcalls are
-	 * write-through to the daemon, but the daemon publishes staged data to
-	 * the filer only on FLUSH — so flush before releasing, making our
-	 * writes visible to the next holder. Not gated on this file's
-	 * FMODE_WRITE (unlike close's flush): the lock fd is often read-only —
-	 * flock(1) opens O_RDONLY while the writes went through another fd —
-	 * and the daemon's buffer is per-path, so flush is a no-op when
-	 * nothing is staged. A failed flush still releases (a held-forever
-	 * lock is worse; durability remains fsync's contract). */
-	if (unlock && !getlk) {
-		struct swvfs_request *fr =
-			swvfs_req_from_dentry(SWVFS_OP_FLUSH,
-					      file->f_path.dentry);
-		int ferr;
-
-		if (IS_ERR(fr)) {
-			ferr = PTR_ERR(fr);
-		} else {
-			fr->si = SWVFS_I(file_inode(file));
-			fr->req.expected_ino = file_inode(file)->i_ino;
-			ferr = swvfs_send_save(fr);
-			swvfs_free_req(fr);
-		}
-		if (ferr)
-			pr_warn_ratelimited(
-				"seaweedvfs: pre-unlock flush failed: %d\n",
-				ferr);
-	}
 
 	for (;;) {
 		struct swvfs_request *r;
@@ -3407,9 +3409,10 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 		swvfs_free_req(r);
 
 		if (unlock) {
-			/* Mirror the release locally regardless of the RPC result. */
+			/* Mirror the release locally regardless of the RPC result,
+			 * which only swvfs_give_up_flock (FL_EXISTS) is told. */
 			locks_lock_file_wait(file, fl);
-			return 0;
+			return SWVFS_FL_FLAGS(fl) & FL_EXISTS ? err : 0;
 		}
 		if (err == 0) {
 			/* The other half of the coherence point: the previous
@@ -3418,7 +3421,10 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 			 * Drop this inode's cache so reads under the lock
 			 * re-fetch (same actions as a pushed invalidation). */
 			swvfs_drop_cached(file_inode(file));
-			return locks_lock_file_wait(file, fl); /* record locally */
+			err = locks_lock_file_wait(file, fl); /* record locally */
+			if (err && is_flock)
+				swvfs_give_up_flock(file, fl, true);
+			return err;
 		}
 		if (err == -EAGAIN && blocking) {
 			if (msleep_interruptible(50))
@@ -3429,13 +3435,64 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 	}
 }
 
+/* A refused flock gives up the one it was to convert, as flock(2) does before it
+ * waits or fails. Two holders of a shared lock that both want it exclusive would
+ * otherwise keep each other from it for ever. One that the filer has granted, and
+ * only this mount refuses, goes as well: no close would release it. */
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl,
+				bool granted)
+{
+	struct file_lock held;
+
+	locks_init_lock(&held);
+	locks_copy_lock(&held, fl);
+	SWVFS_FL_TYPE(&held) = F_UNLCK;
+	SWVFS_FL_FLAGS(&held) |= FL_EXISTS;
+	if (locks_lock_file_wait(file, &held) == -ENOENT && !granted)
+		return;
+	swvfs_flush_before_unlock(file);
+	if (!swvfs_dist_lock(file, &held, true, false, false))
+		return;
+	/* The filer may still have it. Keep it here as well, so that the next try
+	 * or the close gives it up. */
+	SWVFS_FL_TYPE(&held) = F_RDLCK;
+	SWVFS_FL_FLAGS(&held) &= ~FL_EXISTS;
+	locks_lock_file_wait(file, &held);
+}
+
 static int seaweedvfs_flock(struct file *file, int cmd, struct file_lock *fl)
 {
-	return swvfs_dist_lock(file, fl, true, false, SWVFS_FL_FLAGS(fl) & FL_SLEEP);
+	struct mutex *lock = &SWVFS_I(file_inode(file))->flock_lock;
+	bool blocking = SWVFS_FL_FLAGS(fl) & FL_SLEEP;
+	bool unlock = SWVFS_FL_IS_UNLOCK(fl);
+	int err;
+
+	if (unlock)
+		swvfs_flush_before_unlock(file); /* can be slow */
+	/* Threads and children that share the file are one owner: a late unlock of
+	 * one would release what another has got since. So the filer and the
+	 * kernel's list change together, and nothing sleeps for a lock meanwhile. */
+	SWVFS_FL_FLAGS(fl) &= ~FL_SLEEP;
+	for (;;) {
+		if (unlock)
+			mutex_lock(lock); /* also when killed: close has no other try */
+		else if (mutex_lock_killable(lock))
+			return -EINTR;
+		err = swvfs_dist_lock(file, fl, true, false, false);
+		if (err == -EAGAIN)
+			swvfs_give_up_flock(file, fl, false);
+		mutex_unlock(lock);
+		if (err != -EAGAIN || !blocking)
+			return err;
+		if (msleep_interruptible(50))
+			return -EINTR;
+	}
 }
 
 static int seaweedvfs_lock(struct file *file, int cmd, struct file_lock *fl)
 {
+	if (cmd != F_GETLK && SWVFS_FL_IS_UNLOCK(fl))
+		swvfs_flush_before_unlock(file);
 	return swvfs_dist_lock(file, fl, false, cmd == F_GETLK, cmd == F_SETLKW);
 }
 
@@ -3783,11 +3840,14 @@ static void swvfs_free_inode(struct inode *inode)
 	kmem_cache_free(swvfs_inode_cachep, SWVFS_I(inode));
 }
 
-/* Slab constructor: init only the embedded VFS inode (runs once per object, and
- * must survive reuse); cache_gen is (re)set per allocation in swvfs_alloc_inode. */
+/* Slab constructor: init only the embedded VFS inode and the mutex (runs once per
+ * object, and must survive reuse); cache_gen is (re)set per allocation in swvfs_alloc_inode. */
 static void swvfs_inode_init_once(void *p)
 {
-	inode_init_once(&((struct swvfs_inode *)p)->vfs_inode);
+	struct swvfs_inode *si = p;
+
+	inode_init_once(&si->vfs_inode);
+	mutex_init(&si->flock_lock);
 }
 
 static const struct super_operations seaweedvfs_super_ops = {
