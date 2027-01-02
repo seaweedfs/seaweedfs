@@ -77,6 +77,7 @@ func TestWriteManifestWithFixedPartitionFields(t *testing.T) {
 	}
 	u1, u2 := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff"), uuid.MustParse("ffffffff-4455-6677-8899-aabbccddeeff")
 	long := iceberg.PrimitiveTypes.Int64
+	fieldID := func(i int) int { return 1000 + i*1000000 }
 	for _, tc := range []struct {
 		name  string
 		types []iceberg.Type
@@ -98,7 +99,7 @@ func TestWriteManifestWithFixedPartitionFields(t *testing.T) {
 			name := fmt.Sprintf("p%d", i)
 			names = append(names, name)
 			columns = append(columns, iceberg.NestedField{ID: i + 1, Name: name, Type: typ})
-			partitioned = append(partitioned, iceberg.PartitionField{SourceIDs: []int{i + 1}, FieldID: 1000 + i, Name: name, Transform: iceberg.IdentityTransform{}})
+			partitioned = append(partitioned, iceberg.PartitionField{SourceIDs: []int{i + 1}, FieldID: fieldID(i), Name: name, Transform: iceberg.IdentityTransform{}})
 		}
 		schema, spec := iceberg.NewSchema(0, columns...), iceberg.NewPartitionSpecID(3, partitioned...)
 		for version := 1; version <= 3; version++ {
@@ -117,7 +118,7 @@ func TestWriteManifestWithFixedPartitionFields(t *testing.T) {
 					for i, values := range tc.files {
 						partition := make(map[int]any)
 						for j, v := range values {
-							partition[1000+j] = v
+							partition[fieldID(j)] = v
 						}
 						want = append(want, partition)
 						df, err := iceberg.NewDataFileBuilder(spec, fileContent, fmt.Sprintf("s3://b/t/data/%d.parquet", i), iceberg.ParquetFile, partition, nil, nil, int64(10+i), 100)

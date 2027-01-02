@@ -180,7 +180,7 @@ func mergeManifestPartitions(files [][]byte, spec iceberg.PartitionSpec) ([]byte
 				branches, _ := field["type"].([]any)
 				for _, b := range branches {
 					if fixed, ok := b.(map[string]any); ok {
-						fixed["name"] = fmt.Sprintf("partition_%v", field["field-id"])
+						fixed["name"] = fmt.Sprintf("partition_%.0f", field["field-id"])
 					}
 				}
 			}
