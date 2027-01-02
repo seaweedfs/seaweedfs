@@ -67,6 +67,11 @@ type MetaAggregator struct {
 	// peerCapabilities is what followed peers reported as their capabilities
 	// when their subscription last connected. Guarded by peerChansLock.
 	peerCapabilities map[pb.ServerAddress][]string
+	// unprovenPeers marks followed peers whose last subscription was refused with
+	// ErrPeerUnproven: nothing comes from them. Guarded by peerChansLock.
+	unprovenPeers map[pb.ServerAddress]bool
+	// refusedSinceLock is for the update of peersRefusedSinceKey.
+	refusedSinceLock sync.Mutex
 	// leftSharedStore holds when removed peers that shared this filer's store
 	// left (RanOnThisStore), for peerResumeRetention. Guarded by peerChansLock.
 	leftSharedStore map[pb.ServerAddress]int64
@@ -167,6 +172,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		peerEnded:              make(map[pb.ServerAddress]chan struct{}),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
 		peerCapabilities:       make(map[pb.ServerAddress][]string),
+		unprovenPeers:          make(map[pb.ServerAddress]bool),
 		leftSharedStore:        make(map[pb.ServerAddress]int64),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
@@ -253,6 +259,7 @@ func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
 	}
 	delete(ma.peerSharesStore, address)
 	delete(ma.peerCapabilities, address)
+	delete(ma.unprovenPeers, address)
 	// Only mark: dropping the watermarks at once would let subscribers
 	// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
 	ma.markPeerWatermarkRemoved(address)
@@ -393,6 +400,45 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 	}
 }
 
+func (ma *MetaAggregator) notePeerProven(peer pb.ServerAddress) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	delete(ma.unprovenPeers, peer)
+}
+
+// notePeerUnproven has nothing wait for peer, whose subscription from startFrom on
+// was refused, unless it has delivered before: then it counts like one that can
+// not be reached. Once it is proven, also after it left and came back, it is
+// followed from startFrom on.
+func (ma *MetaAggregator) notePeerUnproven(peer pb.ServerAddress, stopChan <-chan struct{}, startFrom int64) {
+	defer ma.appendWaitingEvents()
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	if ma.peerChans[peer] != stopChan {
+		return
+	}
+	ma.unprovenPeers[peer] = true
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	if peer == ma.self || ma.peerWatermarks[peer] > 0 {
+		return
+	}
+	// The mark keeps the deletes that it may not know of (ReplayedThroughTsNs).
+	ma.peerRemovedAtNs[peer] = time.Now().UnixNano() - int64(peerWatermarkRemovalGrace) - 1
+	if _, found := ma.peerResumeTsNs[peer]; !found {
+		ma.peerResumeTsNs[peer] = startFrom
+	}
+	ma.dropExpiredRemovedPeersLocked()
+}
+
+// IsUnproven reports whether nothing is taken from peer, as it did not prove to
+// have the signing key (ErrPeerUnproven).
+func (ma *MetaAggregator) IsUnproven(peer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	return ma.unprovenPeers[peer]
+}
+
 // SharesStore reports whether peer is followed and runs on this filer's
 // store, so an entry missing here is missing there too. A peer not yet
 // connected reports false.
@@ -467,7 +513,8 @@ const peerLogListTimeout = 30 * time.Second
 // own store. A failed listing fails the read: the files it hides would be
 // skipped for good. Peers marked removed, or refusing connections for
 // peerUnreachableRemovalAfter even after their mark expired, are left out, as
-// their unflushed events are once the settled horizon passes.
+// their unflushed events are once the settled horizon passes, and so are
+// unproven ones.
 func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath, startFileName string, inclusive bool) (entries []*Entry, err error) {
 	nowNs := time.Now().UnixNano()
 	ma.peerChansLock.Lock()
@@ -477,7 +524,7 @@ func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath,
 		_, removed := ma.peerRemovedAtNs[peer]
 		since, failing := ma.peerUnreachableSinceNs[peer]
 		retired := removed || failing && nowNs-since >= int64(peerUnreachableRemovalAfter)
-		if peer != ma.self && !ma.peerSharesStore[peer] && !retired {
+		if peer != ma.self && !ma.peerSharesStore[peer] && !ma.unprovenPeers[peer] && !retired {
 			peers = append(peers, peer)
 		}
 	}
@@ -487,6 +534,9 @@ func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath,
 		listCtx, cancel := context.WithTimeout(ctx, peerLogListTimeout)
 		peerEntries, listErr := ma.peerLogDirLister(listCtx, peer, dir, startFileName, inclusive)
 		cancel()
+		if errors.Is(listErr, ErrPeerUnproven) {
+			continue // proofs are required since its subscription connected
+		}
 		if listErr != nil {
 			return nil, fmt.Errorf("list %s on peer %s: %w", dir, peer, listErr)
 		}
@@ -497,6 +547,9 @@ func (ma *MetaAggregator) listPeerLogDir(ctx context.Context, dir util.FullPath,
 
 func (ma *MetaAggregator) readPeerLogDir(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) (entries []*Entry, err error) {
 	err = pb.WithFilerClient(false, 0, peer, ma.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		if err := ma.filer.CheckPeerProof(ctx, client, peer); err != nil {
+			return err
+		}
 		return filer_pb.SeaweedList(ma.filer.peerCallContext(ctx), client, string(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
 			entries = append(entries, FromPbEntry(string(dir), entry))
 			return nil
@@ -859,9 +912,10 @@ func lowWatermarkOf(watermarks map[pb.ServerAddress]int64) int64 {
 
 // PeersCaughtUpTo reports whether every listed peer's stream has delivered
 // an event or idle heartbeat at or past tsNs, i.e. no pre-tsNs backlog can
-// still arrive from it. A peer no longer tracked counts as caught up: it
-// cannot deliver a backlog anymore.
+// still arrive from it. A peer no longer tracked, or unproven, counts as caught
+// up: it cannot deliver a backlog anymore.
 func (ma *MetaAggregator) PeersCaughtUpTo(peers []pb.ServerAddress, tsNs int64) bool {
+	peers = slices.DeleteFunc(slices.Clone(peers), ma.IsUnproven)
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	for _, peer := range peers {
@@ -1101,6 +1155,17 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	// The peer may be back on another store, whose tree is copied first.
 	ma.notePeerReplayed(peer, stopChan, 0)
 	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
+	if errors.Is(err, ErrPeerUnproven) {
+		// What it says of itself only decides which filer makes a write. Filers of
+		// an older version on this store go on to make theirs during an upgrade.
+		ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
+		ma.notePeerUnproven(peer, stopChan, lastTsNs)
+		if noteErr := ma.noteRefusedSince(f, peer, peerSignature, lastTsNs); noteErr != nil {
+			glog.Errorf("%v", noteErr)
+		}
+		// As below for the other digest.
+		return lastTsNs, fmt.Errorf("%w: %w", errPeerUnreachable, err)
+	}
 	if err != nil {
 		// It may answer as an older version by the time it is back.
 		ma.notePeerStore(peer, stopChan, ma.SharesStore(peer), nil)
@@ -1115,6 +1180,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		// low watermarks instead of letting its zero hold every subscriber.
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
+	ma.notePeerProven(peer)
 	ma.notePeerReachable(peer, stopChan)
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
@@ -1141,6 +1207,13 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				return lastTsNs, fmt.Errorf("initial metadata sync from %s: %v", peer, traverseErr)
 			}
 			lastTsNs = preTraverseTime.Add(-time.Minute).UnixNano()
+			// What it deleted while it was refused is not in its tree, but may
+			// have been copied from another peer.
+			if sinceTsNs, err := readRefusedSince(f); err == nil {
+				lastTsNs = min(lastTsNs, sinceTsNs)
+			} else if !errors.Is(err, ErrKvNotFound) {
+				return startFrom, err
+			}
 			if err := ma.updateOffset(f, peer, peerSignature, lastTsNs); err != nil {
 				return lastTsNs, fmt.Errorf("save bootstrap offset for peer %s: %w", peer, err)
 			}
@@ -1568,17 +1641,12 @@ func (f *Filer) applyTraversedEntry(ctx context.Context, peer pb.ServerAddress, 
 
 // readFilerStoreSignature returns a peer filer's store signature, the digest
 // it reports, empty for a filer that predates the setting, and its
-// capabilities.
+// capabilities, also with ErrPeerUnproven.
 func (ma *MetaAggregator) readFilerStoreSignature(ctx context.Context, peer pb.ServerAddress) (sig int32, digest string, capabilities []string, err error) {
 	err = pb.WithFilerClient(false, 0, peer, ma.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(ma.filer.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return err
-		}
-		sig = resp.Signature
-		digest = resp.Digest
-		capabilities = resp.Capabilities
-		return nil
+		resp, err := ma.filer.ReadPeerConfiguration(ctx, client, peer)
+		sig, digest, capabilities = resp.GetSignature(), resp.GetDigest(), resp.GetCapabilities()
+		return err
 	})
 	return
 }
@@ -1643,6 +1711,42 @@ func (ma *MetaAggregator) updateOffset(f *Filer, peer pb.ServerAddress, peerSign
 	glog.V(4).Infof("updateOffset %s : %d", peer, lastTsNs)
 
 	return
+}
+
+// peersRefusedSinceKey holds the earliest time that a peer without a saved offset
+// was to be followed from, but was refused. One for all peers: what a peer says
+// of itself is not to be trusted before it is proven.
+const peersRefusedSinceKey = "filer.peers.refused.since"
+
+func readRefusedSince(f *Filer) (tsNs int64, err error) {
+	value, err := f.Store.KvGet(context.Background(), []byte(peersRefusedSinceKey))
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", peersRefusedSinceKey, err)
+	}
+	return int64(util.BytesToUint64(value)), nil
+}
+
+func (ma *MetaAggregator) noteRefusedSince(f *Filer, peer pb.ServerAddress, peerSignature int32, tsNs int64) error {
+	if peerSignature == f.Signature {
+		return nil
+	}
+	if _, err := ma.readOffset(f, peer, peerSignature); !errors.Is(err, ErrKvNotFound) {
+		return err
+	}
+	tsNs -= int64(time.Minute) // for the clock of the peer, as after a traversal
+	ma.refusedSinceLock.Lock()
+	defer ma.refusedSinceLock.Unlock()
+	if sinceTsNs, err := readRefusedSince(f); err == nil && sinceTsNs <= tsNs {
+		return nil
+	} else if err != nil && !errors.Is(err, ErrKvNotFound) {
+		return err
+	}
+	value := make([]byte, 8)
+	util.Uint64toBytes(value, uint64(tsNs))
+	if err := f.Store.KvPut(context.Background(), []byte(peersRefusedSinceKey), value); err != nil {
+		return fmt.Errorf("set %s: %w", peersRefusedSinceKey, err)
+	}
+	return nil
 }
 
 // filerClient adapts a SeaweedFilerClient to the FilerClient interface

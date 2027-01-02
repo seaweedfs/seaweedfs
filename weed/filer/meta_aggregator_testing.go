@@ -37,6 +37,15 @@ func (ma *MetaAggregator) ReportPeerWatermarksForTesting(peer pb.ServerAddress, 
 	ma.advancePeerFlushWatermark(peer, flushedTsNs)
 }
 
+// ReportPeerReplayedForTesting stands in for a claim of peer that its changes
+// stamped up to tsNs are all sent, once they are replayed here. Test support only.
+func (ma *MetaAggregator) ReportPeerReplayedForTesting(peer pb.ServerAddress, tsNs int64) {
+	ma.peerChansLock.Lock()
+	stopChan := ma.peerChans[peer]
+	ma.peerChansLock.Unlock()
+	ma.notePeerReplayed(peer, stopChan, tsNs)
+}
+
 // NotePeerStoreForTesting records whether a tracked peer runs on this filer's
 // store, and the capabilities it reported, as its stream does once connected.
 // Test support only.

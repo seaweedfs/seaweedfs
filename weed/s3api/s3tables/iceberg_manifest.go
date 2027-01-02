@@ -3,6 +3,7 @@ package s3tables
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"time"
@@ -44,12 +45,19 @@ func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, 
 }
 
 // ReadManifest is like the function ReadManifest, for a manifest whose entries
-// are kept together with those of the files r read before.
-func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) ([]iceberg.ManifestEntry, error) {
+// are kept together with those of the files r read before. iceberg-go panics on
+// some malformed manifests, such as one without a data_file; here that is an
+// error like any other.
+func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) (entries []iceberg.ManifestEntry, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			entries, err = nil, fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
 	if err := r.check(manifest); err != nil {
 		return nil, err
 	}
-	entries, err := iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
+	entries, err = iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +111,12 @@ type ManifestFileInfo struct {
 // and holds one entry at a time. It refuses the manifests ReadManifest refuses,
 // but may have called visit before it finds the damage: on an error, discard
 // what visit collected.
-func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) error {
+func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
 	if err := r.check(manifest); err != nil {
 		return err
 	}

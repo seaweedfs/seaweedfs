@@ -30,6 +30,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -41,6 +42,9 @@ const (
 	LogFlushInterval = time.Minute
 	PaginationSize   = 1024
 	FilerStoreId     = "filer.store.id"
+	// FilerStoreCopyPending marks a store that has its id, but not yet the
+	// entries of a peer, as none of those found could be copied from.
+	FilerStoreCopyPending = "filer.store.copy.pending"
 	// maxPathForNewParents is the longest path whose missing parents are created
 	// along with it. Each of them holds its own path until the one above is there.
 	maxPathForNewParents = 4096
@@ -114,6 +118,9 @@ type Filer struct {
 	// PeerPingContext authenticates a Ping when a peer refuses PeerContext, as it
 	// does when the clock of this host is far off; nil: nothing does.
 	PeerPingContext func(context.Context) context.Context
+	// PeerProofKeys returns the keys of which a peer has to have one before its
+	// metadata is taken (ReadPeerConfiguration); none: any peer will do.
+	PeerProofKeys func() []security.SigningKey
 	// PeerSubscriptionContext authenticates peer metadata subscriptions; when
 	// nil, PeerContext is used.
 	PeerSubscriptionContext func(context.Context) context.Context
@@ -325,8 +332,8 @@ func (f *Filer) buildRemoteStorageClient(ctx context.Context, remoteConf *remote
 // only at bootstrap is not enough: the store signature is written when the
 // store opens, so a fresh filer refused at bootstrap would restart as an
 // initialized store, skip the bootstrap and serve without its peers' files.
-// A peer that cannot be reached, or does not answer within
-// peerDigestReadTimeout, is skipped; checkPeerDigest decides the rest.
+// A peer that cannot be reached, does not answer within peerDigestReadTimeout
+// or is not followed (ErrPeerUnproven) is skipped; checkPeerDigest decides the rest.
 func (f *Filer) CheckPeerDigests(ctx context.Context, self pb.ServerAddress, nodes []*master_pb.ClusterNodeUpdate) error {
 	for _, node := range nodes {
 		peer := pb.ServerAddress(node.Address)
@@ -356,7 +363,7 @@ func (f *Filer) readPeerDigest(ctx context.Context, peer pb.ServerAddress) (sign
 	ctx, cancel := context.WithTimeout(ctx, peerDigestReadTimeout)
 	defer cancel()
 	err = pb.WithFilerClient(false, f.UniqueFilerId, peer, f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(f.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
+		resp, err := f.ReadPeerConfiguration(ctx, client, peer)
 		if err != nil {
 			return err
 		}
@@ -366,26 +373,94 @@ func (f *Filer) readPeerDigest(ctx context.Context, peer pb.ServerAddress) (sign
 	return
 }
 
-func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (err error) {
-	if len(existingNodes) == 0 {
-		return
+// BootstrapNewStore is MaybeBootstrapFromOnePeer for a filer that starts, if its
+// store is new: isFresh, or refused all peers (ErrPeerUnproven) when it started
+// before, as the store has its id since then. That start stays pending while there
+// is no other filer: one that restarts for its upgrade is not listed for a while.
+func (f *Filer) BootstrapNewStore(ctx context.Context, isFresh bool, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) (isNew bool, err error) {
+	pending, err := f.IsStoreCopyPending(ctx)
+	if err != nil {
+		return isFresh, err
 	}
+	if !isFresh && !pending {
+		return false, nil
+	}
+	if pending {
+		existingNodes = slices.DeleteFunc(slices.Clone(existingNodes), func(node *master_pb.ClusterNodeUpdate) bool {
+			return pb.ServerAddress(node.Address).Equals(self)
+		})
+		if len(existingNodes) == 0 {
+			return true, nil
+		}
+	}
+	err = f.MaybeBootstrapFromOnePeer(ctx, self, existingNodes, snapshotTime)
+	if errors.Is(err, ErrPeerUnproven) {
+		if markErr := f.Store.KvPut(context.WithoutCancel(ctx), []byte(FilerStoreCopyPending), []byte{1}); markErr != nil {
+			err = fmt.Errorf("%w; set %s: %w", err, FilerStoreCopyPending, markErr)
+		}
+	} else if err == nil && pending {
+		err = f.EndStoreCopyPending(ctx)
+	}
+	return true, err
+}
+
+// IsStoreCopyPending reports whether the store still lacks what the other filers
+// have, as this filer refused them (FilerStoreCopyPending).
+func (f *Filer) IsStoreCopyPending(ctx context.Context) (bool, error) {
+	_, err := f.Store.KvGet(ctx, []byte(FilerStoreCopyPending))
+	if errors.Is(err, ErrKvNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", FilerStoreCopyPending, err)
+	}
+	return true, nil
+}
+
+func (f *Filer) EndStoreCopyPending(ctx context.Context) error {
+	if err := f.Store.KvDelete(ctx, []byte(FilerStoreCopyPending)); err != nil {
+		return fmt.Errorf("delete %s: %w", FilerStoreCopyPending, err)
+	}
+	return nil
+}
+
+func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, snapshotTime time.Time) error {
+	if len(existingNodes) == 0 {
+		return nil
+	}
+	var refused error
 	sort.Slice(existingNodes, func(i, j int) bool {
 		return existingNodes[i].CreatedAtNs < existingNodes[j].CreatedAtNs
 	})
-	earliestNode := existingNodes[0]
-	if pb.ServerAddress(earliestNode.Address).Equals(self) {
-		return
-	}
-
-	glog.V(0).Infof("bootstrap from %v clientId:%d", earliestNode.Address, f.UniqueFilerId)
-
-	return pb.WithFilerClient(false, f.UniqueFilerId, pb.ServerAddress(earliestNode.Address), f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(f.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return fmt.Errorf("read configuration of %s: %w", earliestNode.Address, err)
+	for _, node := range existingNodes {
+		if pb.ServerAddress(node.Address).Equals(self) {
+			if refused != nil {
+				continue // an older peer may have what this filer has not
+			}
+			return nil
 		}
-		if err := checkPeerDigest(pb.ServerAddress(earliestNode.Address), resp.Digest, false); err != nil {
+		err := f.bootstrapFromPeer(ctx, pb.ServerAddress(node.Address), snapshotTime)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrPeerUnproven) {
+			return errors.Join(refused, err)
+		}
+		glog.Warningf("not bootstrapping: %v", err)
+		refused = err
+	}
+	return refused
+}
+
+func (f *Filer) bootstrapFromPeer(ctx context.Context, peer pb.ServerAddress, snapshotTime time.Time) error {
+	glog.V(0).Infof("bootstrap from %v clientId:%d", peer, f.UniqueFilerId)
+
+	return pb.WithFilerClient(false, f.UniqueFilerId, peer, f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := f.ReadPeerConfiguration(ctx, client, peer)
+		if err != nil {
+			return fmt.Errorf("read configuration of %s: %w", peer, err)
+		}
+		if err := checkPeerDigest(peer, resp.Digest, false); err != nil {
 			return err
 		}
 		return filer_pb.StreamBfs(f.peerCallContext(ctx), client, "/", snapshotTime.UnixNano(), func(parentPath util.FullPath, pbEntry *filer_pb.Entry, entryTsNs int64) error {
@@ -397,10 +472,9 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			return f.applyTraversedEntry(ctx, pb.ServerAddress(earliestNode.Address), entry, peerTsNs)
+			return f.applyTraversedEntry(ctx, peer, entry, peerTsNs)
 		})
 	})
-
 }
 
 func (f *Filer) AggregateFromPeers(self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, startFrom time.Time) {

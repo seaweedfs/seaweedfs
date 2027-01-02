@@ -15,8 +15,10 @@ import (
 //
 //	atimeMap, dirMtimeMap      cross (bounded, 8192 each): overlays on the attributes the
 //	                           kernel sees; dropped, times would step back to the filer's.
-//	peerDirTimes, movedDirs    dropped: a directory changed while the kernel did not hold it
-//	                           shows the filer's times until its next change.
+//	peerDirTimes, movedDirs    dropped: every directory shows times from the takeover on
+//	                           (dirTimesFrom). Those are earlier than one from a filer
+//	                           whose clock is ahead, but a client lists again for any
+//	                           other time, not only for a later one.
 //	removedDirs                crosses: the only copy of a removed directory's entry, which
 //	                           serves fstat on a descriptor still open until the final forget.
 //	writebackContentErrors     crosses, set flags only (writeback mode): the sticky refusal of
@@ -81,6 +83,7 @@ func (wfs *WFS) importOverlays(imp *handoverImport) {
 		wfs.dirMtimeMap[r.Inode] = time.Unix(0, r.UnixNanos)
 	}
 	wfs.dirMtimeMu.Unlock()
+	wfs.startDirTimes() // requests come before StartBackgroundTasks
 	if len(imp.removedDirs) > 0 {
 		wfs.removedDirMu.Lock()
 		if wfs.removedDirs == nil {
