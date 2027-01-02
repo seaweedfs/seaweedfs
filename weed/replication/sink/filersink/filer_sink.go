@@ -606,6 +606,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		linkCount = 1
 	}
 
+	copiedFrom := time.Now()
 	replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, entry, "")
 
 	if err != nil {
@@ -628,7 +629,7 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
 	}
 	attributes := fs.targetAttributes(key, existing, entry)
-	extended = fs.expireWithData(attributes, extended, stored, nil, replicatedChunks)
+	extended = fs.expireWithData(attributes, extended, stored, nil, replicatedChunks, copiedFrom)
 	request := &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry: &filer_pb.Entry{
@@ -892,6 +893,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 		}
 	}
 
+	copiedFrom := time.Now()
 	switch action {
 	case updateSkip:
 		// a newer, complete version already landed (out-of-order); leave it
@@ -907,7 +909,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
-		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, nil, replicatedChunks)
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, nil, replicatedChunks, copiedFrom)
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = attributes
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())
@@ -935,7 +937,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
-		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, existingEntry.GetChunks(), replicatedChunks)
+		existingEntry.Extended = fs.expireWithData(attributes, newEntry.Extended, existingEntry, existingEntry.GetChunks(), replicatedChunks, copiedFrom)
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = attributes
 		existingEntry.WormEnforcedAtTsNs = max(existingEntry.WormEnforcedAtTsNs, newEntry.GetWormEnforcedAtTsNs())

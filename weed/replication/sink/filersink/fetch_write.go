@@ -429,8 +429,9 @@ func (fs *FilerSink) dataTtlSec(entry *filer_pb.Entry) int32 {
 // expireWithData gives attributes, which an entry's copy gets with extended, the
 // sink's ttl: chunks copied now go after it, and the name has to go with them. A
 // copy that keeps chunks of stored, which is at its path now, goes when stored
-// would have gone. It returns what extended has to be then.
-func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, extended map[string][]byte, stored *filer_pb.Entry, kept, copied []*filer_pb.FileChunk) map[string][]byte {
+// would have gone. It returns what extended has to be then. The ttl of the chunk
+// copied first counts from copiedFrom or later.
+func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, extended map[string][]byte, stored *filer_pb.Entry, kept, copied []*filer_pb.FileChunk, copiedFrom time.Time) map[string][]byte {
 	if fs.ttlSec <= 0 || attributes == nil {
 		return extended
 	}
@@ -438,7 +439,7 @@ func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, extende
 	if storedTtl := stored.GetAttributes().GetTtlSec(); len(kept) > 0 && storedTtl > 0 {
 		expiresAt = ttlBase(stored.GetAttributes(), stored.GetExtended()) + int64(storedTtl)
 	} else if len(copied) > 0 {
-		expiresAt = time.Now().Unix() + int64(fs.ttlSec)
+		expiresAt = copiedFrom.Unix() + int64(fs.ttlSec)
 	} else {
 		return extended
 	}

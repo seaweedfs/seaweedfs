@@ -3520,6 +3520,20 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 			})
 		}
 	})
+	t.Run("a copy that takes long", func(t *testing.T) {
+		file := sourceFile("f", 100, 100, "ab")
+		file.Attributes.Crtime = time.Now().Unix()
+		target, fs := newMoveCluster(t, liveAt(file))
+		fs.ttlSec = 600
+		var firstCopied int64
+		target.onCopy = func() {
+			firstCopied = time.Now().Unix()
+			time.Sleep(1100 * time.Millisecond)
+		}
+		require.NoError(t, fs.CreateEntry("/dst/f", file, nil))
+		got := target.at("/dst/f").Attributes
+		require.LessOrEqual(t, got.Crtime+int64(got.TtlSec), firstCopied+600, "the first chunk goes before the name")
+	})
 	t.Run("a copy from before the sink had a ttl", func(t *testing.T) {
 		file := sourceFile("f", 100, 100, "ab")
 		target, fs := newMoveCluster(t, liveAt(file))
