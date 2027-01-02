@@ -38,7 +38,8 @@ func (s *emptyingStore) DeleteFolderChildren(ctx context.Context, folder util.Fu
 	for _, child := range children {
 		err = errors.Join(err, s.racingStore.DeleteEntry(ctx, child))
 	}
-	if act := s.act; act != nil && folder == s.folder {
+	if folder == s.folder && s.act != nil { // other folders are deleted at the same time
+		act := s.act
 		s.act = nil
 		act()
 	}
@@ -47,7 +48,7 @@ func (s *emptyingStore) DeleteFolderChildren(ctx context.Context, folder util.Fu
 
 func (s *emptyingStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, includeStart bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
 	last, err := s.racingStore.ListDirectoryPrefixedEntries(ctx, dir, start, includeStart, limit, prefix, each)
-	if s.act == nil && dir == s.folder {
+	if dir == s.folder && s.act == nil {
 		if s.listings++; s.listings == 2 && s.listed != nil {
 			s.listed()
 		}
