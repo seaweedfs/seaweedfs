@@ -782,31 +782,20 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 	}
 	// The folder is gone, so a caller that hung up does not end this.
 	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
-	written, lastFileName := false, ""
-	for !written {
-		count := 0
-		_, err := f.Store.ListDirectoryPrefixedEntries(ctx, folder.FullPath, lastFileName, false, PaginationSize, "", func(entry *Entry) (bool, error) {
-			count++
-			// the stored name: Name() replaces bytes that are not UTF-8
-			_, lastFileName = path.Split(string(entry.FullPath))
-			// the listing before the delete does not count expired entries either
-			written = !listingExpired(entry)
-			return !written, nil
-		})
-		if err != nil {
-			glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
-			return nil
-		}
-		if !written && count < PaginationSize {
-			return nil
-		}
+	written, err := f.FirstStoredIn(ctx, folder.FullPath)
+	if err != nil {
+		glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
+		return nil
+	}
+	if written == nil {
+		return nil
 	}
 	kept := folder.ShallowClone()
 	if keepsRemoteFolderOnly(ctx) {
 		kept.dropRemoteObject()
 	}
 	// no limit on the name: the folder was stored under it
-	err := f.CreateEntry(ctx, kept, nil, true, false, nil, false, 0)
+	err = f.CreateEntry(ctx, kept, nil, true, false, nil, false, 0)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		// Nothing reads the deleted folder's chunks now, unless another delete
 		// of the same folder has put it back.
@@ -821,6 +810,27 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 		return fmt.Errorf("put back folder %s, written to while it was deleted: %w", folder.FullPath, err)
 	}
 	return fmt.Errorf("%w: %s", ErrNonEmptyFolder, folder.FullPath)
+}
+
+// FirstStoredIn returns the first entry the store has in folder, or nil. It passes
+// over expired ones, as a listing does, and leaves them there.
+func (f *Filer) FirstStoredIn(ctx context.Context, folder util.FullPath) (first *Entry, err error) {
+	for lastFileName := ""; ; {
+		count := 0
+		_, err = f.Store.ListDirectoryPrefixedEntries(ctx, folder, lastFileName, false, PaginationSize, "", func(entry *Entry) (bool, error) {
+			count++
+			// the stored name: Name() replaces bytes that are not UTF-8
+			_, lastFileName = path.Split(string(entry.FullPath))
+			if listingExpired(entry) {
+				return true, nil
+			}
+			first = entry
+			return false, nil
+		})
+		if err != nil || first != nil || count < PaginationSize {
+			return first, err
+		}
+	}
 }
 
 // collectionDeleteTimeout bounds the collection delete a bucket entry's own

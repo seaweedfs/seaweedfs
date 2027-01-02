@@ -88,3 +88,8 @@ func TestUnlinksOfAllNamesOfAFileThroughOneFilerOnTiKV(t *testing.T) {
 		t.Errorf("link record after the last name was deleted: %v, want it gone", err)
 	}
 }
+
+// A transaction of TiKV does not see what another filer commits after it began.
+func TestCreateDuringARenameThroughAnotherFilerOnTiKV(t *testing.T) {
+	testCreateDuringARenameThroughAnotherFiler(t, newMockTiKVStore, true)
+}
