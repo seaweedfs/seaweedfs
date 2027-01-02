@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -169,9 +170,14 @@ func TestFileDeletedWhileItIsAnnouncedOnceMore(t *testing.T) {
 	if event := sink.Last().GetEventNotification(); event.GetNewEntry() != nil || event.GetOldEntry().GetName() != folder.Name() {
 		t.Errorf("the request answers with %v, and not with the delete it was sent for", event)
 	}
-	announced := &filer_pb.SubscribeMetadataResponse{} // the last event of this filer
+	announced := &filer_pb.SubscribeMetadataResponse{} // the last create of this filer
 	if _, _, err := h.a.filer.LocalMetaLogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(1, gapResumeCursorOffset), math.MaxInt64, func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
-		return false, proto.Unmarshal(logEntry.Data, announced)
+		event := &filer_pb.SubscribeMetadataResponse{}
+		err := proto.Unmarshal(logEntry.Data, event)
+		if event.GetEventNotification().GetNewEntry() != nil {
+			announced = event
+		}
+		return false, err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +222,77 @@ func TestFolderMadeWhereAnotherFilerDeletesAllFolders(t *testing.T) {
 			}
 			if has := followed(queue.snapshot()); len(has) != 1 || !has["/ckpt"] {
 				t.Errorf("who follows the events has %v, want /ckpt", has)
+			}
+		})
+	}
+}
+
+// actingQueue acts before the nth create event of path is sent.
+type actingQueue struct {
+	captureQueue
+	path string
+	nth  int
+	act  func()
+}
+
+func (q *actingQueue) SendMessage(key string, message proto.Message) error {
+	if event, ok := message.(*filer_pb.EventNotification); ok && key == q.path && event.NewEntry != nil {
+		if q.nth--; q.nth == 0 {
+			q.act()
+		}
+	}
+	return q.captureQueue.SendMessage(key, message)
+}
+
+// The file is deleted or written again just before its event is sent once more. Whoever
+// follows the events has what is stored.
+func TestFileChangedWhileItsEventIsSentAgain(t *testing.T) {
+	ctx := context.Background()
+	const late = "/ckpt/run/late"
+	for _, deleted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("deleted %v", deleted), func(t *testing.T) {
+			queue := &actingQueue{path: late, nth: 2}
+			swapNotificationQueue(t, queue)
+			shared := newRenameTestStore()
+			h := newRacingFilers(t, shared)
+			h.a.filer.SetStoreShared(func() bool { return true })
+			write := func(mtime int64) {
+				req := raceTestCreateRequest(late, false)
+				req.Entry.Attributes.Mtime = mtime
+				if resp, err := h.b.CreateEntry(ctx, req); err != nil || resp.Error != "" {
+					t.Errorf("create: %v %v", err, resp)
+				}
+			}
+			queue.act = func() {
+				if !deleted {
+					write(1700000200)
+				} else if resp, err := h.b.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt/run", Name: "late"}); err != nil || resp.Error != "" {
+					t.Errorf("delete: %v %v", err, resp)
+				}
+			}
+			for i, p := range []string{"/ckpt", "/ckpt/run"} {
+				shared.entries[p] = newDirectoryEntry(p, uint64(100+i))
+			}
+			h.a.filer.Store = filer.NewFilerStoreWrapper(&emptyingStore{racingStore: &racingStore{shared}, folder: "/ckpt/run", act: func() { write(1700000100) }})
+
+			if resp, err := h.a.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "run", IsRecursive: true}); err != nil || resp.Error != "" {
+				t.Fatalf("delete: %v %v", err, resp)
+			}
+
+			if queue.nth > 0 {
+				t.Fatal("the event was not sent again")
+			}
+			events := queue.snapshot()
+			if has := followed(events)[late]; has == deleted {
+				t.Errorf("who follows the events has the file: %v, want %v", has, !deleted)
+			}
+			for _, event := range slices.Backward(events) {
+				if event.key == late && event.notification.NewEntry != nil {
+					if got := event.notification.NewEntry.Attributes.Mtime; !deleted && got != 1700000200 {
+						t.Errorf("the last event has mtime %d, want that of the last write", got)
+					}
+					break
+				}
 			}
 		})
 	}

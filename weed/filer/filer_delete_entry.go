@@ -843,7 +843,7 @@ func (f *Filer) putBackFoldersWrittenTo(ctx context.Context, folders []*Entry) (
 // time of the listing, so a delete that comes after it is newer, whichever is sent first.
 func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 	for lastFileName := ""; ; {
-		listedCtx := withMutationTsNs(ctx, f.LogFenceTsNs())
+		listedTsNs := f.LogFenceTsNs()
 		entries, hasMore, err := f.ListDirectoryEntries(ctx, folder, lastFileName, false, PaginationSize, "", "", "")
 		if err != nil {
 			glog.WarningfCtx(ctx, "list folder %s, written to while it was deleted: %v", folder, err)
@@ -851,7 +851,7 @@ func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 		}
 		for _, entry := range entries {
 			_, lastFileName = path.Split(string(entry.FullPath))
-			f.NotifyUpdateEvent(listedCtx, nil, entry, false, false, nil)
+			f.announceStored(ctx, entry, listedTsNs)
 			if entry.IsDirectory() {
 				f.announceWhatIsIn(ctx, entry.FullPath)
 			}
@@ -859,6 +859,30 @@ func (f *Filer) announceWhatIsIn(ctx context.Context, folder util.FullPath) {
 		if !hasMore {
 			return
 		}
+	}
+}
+
+// announceStored sends the create event of entry, which was read after readTsNs. Another
+// filer can have changed or deleted it since, and sent the event of that first. Who applies
+// the events as they come, like filer.sync, does not go by their stamps, so the entry is read
+// once more and followed until it is as announced.
+func (f *Filer) announceStored(ctx context.Context, entry *Entry, readTsNs int64) {
+	for {
+		f.NotifyUpdateEvent(withMutationTsNs(ctx, readTsNs), nil, entry, false, false, nil)
+		readTsNs = f.LogFenceTsNs()
+		stored, err := f.Store.FindEntry(ctx, entry.FullPath)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			f.NotifyUpdateEvent(withMutationTsNs(ctx, readTsNs), entry, nil, false, false, nil)
+			return
+		}
+		if err != nil {
+			glog.WarningfCtx(ctx, "read %s again after its event: %v", entry.FullPath, err)
+			return
+		}
+		if stored.CommitTsNs == entry.CommitTsNs {
+			return
+		}
+		entry = stored
 	}
 }
 
