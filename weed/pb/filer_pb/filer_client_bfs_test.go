@@ -253,6 +253,21 @@ func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
 	}
 }
 
+func TestTraverseBfsRefusesToWalkWithoutWorkers(t *testing.T) {
+	failed := make(chan error, 1)
+	go func() {
+		failed <- TraverseBfs(context.Background(), 0, nil, "/", func(util.FullPath, *Entry) error { return nil })
+	}()
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("a walk without workers succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a walk without workers never returns")
+	}
+}
+
 // A walk that ends early with its context has not seen everything, and says so.
 func TestTraverseBfsReportsAnEndedContext(t *testing.T) {
 	filerClient := startStubFiler(t, &stubFiler{listings: func(*ListEntriesRequest, func(*Entry) error) error { return nil }})

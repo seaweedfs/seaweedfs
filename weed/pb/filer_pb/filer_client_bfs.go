@@ -25,6 +25,9 @@ func TraverseBfs(ctx context.Context, workerCount int, filerClient FilerClient, 
 	if parentPath == "" { // the workers take it for an empty queue and wait forever
 		return errors.New("the path is empty")
 	}
+	if workerCount < 1 { // nobody would empty the queue
+		return fmt.Errorf("%d workers can not walk %s", workerCount, parentPath)
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
