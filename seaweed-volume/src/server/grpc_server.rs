@@ -1807,16 +1807,22 @@ impl VolumeServer for VolumeGrpcService {
             };
             match vol {
                 None => Err(crate::storage::volume::VolumeError::VolumeNotFound(vid)),
-                Some(vol) => vol.claim_compaction().and_then(|claim| {
-                    // Go's CommitCompact waits out leased readers under
-                    // dataFileAccessLock — do it without holding the store
-                    // guard, so a slow download stalls only this vacuum.
-                    let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
-                    let _lease = vol.instance().write_lock();
-                    let is_read_only = vol.is_read_only();
-                    vol.commit_compact_held(&claim)
-                        .map(|_| (is_read_only, vol.dat_file_size().unwrap_or(0)))
-                }),
+                Some(vol) => {
+                    let committed = vol.claim_compaction().and_then(|claim| {
+                        // Go's CommitCompact waits out leased readers under
+                        // dataFileAccessLock — do it without holding the store
+                        // guard, so a slow download stalls only this vacuum.
+                        let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
+                        let _lease = vol.instance().write_lock();
+                        let is_read_only = vol.is_read_only();
+                        vol.commit_compact_held(&claim)
+                            .map(|_| (is_read_only, vol.dat_file_size().unwrap_or(0)))
+                    });
+                    if committed.is_err() {
+                        vol.reopen_after_failed_commit();
+                    }
+                    committed
+                }
             }
         };
         crate::metrics::VACUUMING_HISTOGRAM
