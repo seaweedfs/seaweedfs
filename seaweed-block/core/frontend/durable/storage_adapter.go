@@ -226,6 +226,7 @@ type StorageBackend struct {
 	observer          WriteObserver // optional; nil = no replication fan-out
 	writeAck          WriteAckPolicy
 	profile           writeProfile
+	io                ioCounters
 	lbaWriteLocks     [256]sync.Mutex
 	testBeforeRMWRead func()
 }
@@ -681,7 +682,8 @@ func (b *StorageBackend) StopIO(ctx context.Context, evidence string) error {
 // error. Subject to the same gate stack as I/O: closed → Err-
 // BackendClosed, non-operational → ErrNotReady, lineage drift →
 // ErrStalePrimary.
-func (b *StorageBackend) Sync(ctx context.Context) error {
+func (b *StorageBackend) Sync(ctx context.Context) (err error) {
+	defer b.io.flush.begin(ctx).end(nil, &err)
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
 	latencyStart := time.Now()
@@ -727,7 +729,8 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 
 // Read copies up to len(p) bytes starting at offset. Reads past
 // end-of-volume return zero bytes (no error). Every read is gated.
-func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (int, error) {
+func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (n int, err error) {
+	defer b.io.read.begin(ctx).end(&n, &err)
 	ctx, cancel := frontend.WithReadBudget(ctx, time.Time{})
 	defer cancel()
 	release, err := b.admitAfterAttach(ctx)
@@ -741,7 +744,7 @@ func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (int,
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
 	}
-	n, err := b.readBytes(ctx, offset, p)
+	n, err = b.readBytes(ctx, offset, p)
 	if hydrationPendingOnly(err) {
 		if gateErr := b.gate(); gateErr != nil {
 			return 0, gateErr
@@ -851,7 +854,8 @@ func (b *StorageBackend) attachReadyTimeout(cause error) error {
 // writes perform a read-modify-write: fetch the current block,
 // overlay the partial range, write the full block back.
 // Every write is gated.
-func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (int, error) {
+func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (n int, err error) {
+	defer b.io.write.begin(ctx).end(&n, &err)
 	return b.writeCommand(ctx, "Write", offset, func(ctx context.Context) (int, error) {
 		if len(p) == 0 {
 			return 0, nil

@@ -29,12 +29,12 @@ func TestWALHoldMetricsAtomicSourceAndAccess(t *testing.T) {
 		query, remote string
 		want          int
 	}{
-		{"?volume=v1", "127.0.0.1:9000", 200}, {"?volume=other", "127.0.0.1:9000", 404}, {"", "127.0.0.1:9000", 400}, {"?volume=v1", "192.0.2.1:9000", 403},
+		{"?volume=v1", "127.0.0.1:9000", 200}, {"?volume=other", "127.0.0.1:9000", 404}, {"", "127.0.0.1:9000", 200}, {"?volume=v1", "192.0.2.1:9000", 403},
 	} {
 		r := httptest.NewRequest("GET", "/metrics"+tc.query, nil)
 		r.RemoteAddr = tc.remote
 		w := httptest.NewRecorder()
-		s.handleWALHoldMetrics(w, r)
+		s.handleMetrics(w, r)
 		if w.Code != tc.want {
 			t.Fatalf("%s %s status%d want%d", tc.remote, tc.query, w.Code, tc.want)
 		}

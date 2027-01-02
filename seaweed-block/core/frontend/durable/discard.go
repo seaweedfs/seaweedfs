@@ -14,12 +14,13 @@ func (b *StorageBackend) DiscardUnit() uint32 { return b.discardUnit }
 // Discard writes zeros to every whole chunk inside ranges. A chunk that the
 // checkpoint coverage knows to be zero is left out: it was zero at a moment
 // during the command.
-func (b *StorageBackend) Discard(ctx context.Context, ranges []frontend.ByteRange) error {
+func (b *StorageBackend) Discard(ctx context.Context, ranges []frontend.ByteRange) (err error) {
+	defer b.io.discard.begin(ctx).end(nil, &err)
 	first := int64(-1) // for the log
 	if len(ranges) > 0 {
 		first = int64(ranges[0].Offset)
 	}
-	_, err := b.writeCommand(ctx, "Discard", first, func(ctx context.Context) (written int, err error) {
+	_, err = b.writeCommand(ctx, "Discard", first, func(ctx context.Context) (written int, err error) {
 		known, _ := b.storage.(interface{ KnownZeroChunk(uint64) bool })
 		unit := uint64(b.discardUnit)
 		if unit == 0 {
