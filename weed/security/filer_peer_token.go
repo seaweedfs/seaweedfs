@@ -104,11 +104,12 @@ func peerTokenSigner(ctx context.Context) PeerTokenSigner {
 	return signer
 }
 
-// SignForPeer adds the token of a WithPeerTokenSigner context to a call to address.
+// SignForPeer adds the token of a WithPeerTokenSigner context to a call to address,
+// or has the token that ctx carries name the filer there, if it was listed.
 func SignForPeer(ctx context.Context, address string) context.Context {
 	signer := peerTokenSigner(ctx)
 	if signer == nil {
-		return ctx
+		return signContextForListedFiler(ctx, address)
 	}
 	token := signer(address)
 	if token == "" {
