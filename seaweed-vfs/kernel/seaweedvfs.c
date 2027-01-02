@@ -3409,9 +3409,10 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 		swvfs_free_req(r);
 
 		if (unlock) {
-			/* Mirror the release locally regardless of the RPC result. */
+			/* Mirror the release locally regardless of the RPC result,
+			 * which only swvfs_give_up_flock (FL_EXISTS) is told. */
 			locks_lock_file_wait(file, fl);
-			return 0;
+			return SWVFS_FL_FLAGS(fl) & FL_EXISTS ? err : 0;
 		}
 		if (err == 0) {
 			/* The other half of the coherence point: the previous
@@ -3444,8 +3445,14 @@ static void swvfs_give_up_flock(struct file *file, struct file_lock *fl)
 	locks_copy_lock(&held, fl);
 	SWVFS_FL_TYPE(&held) = F_UNLCK;
 	SWVFS_FL_FLAGS(&held) |= FL_EXISTS;
-	if (locks_lock_file_wait(file, &held) != -ENOENT)
-		swvfs_dist_lock(file, &held, true, false, false);
+	if (locks_lock_file_wait(file, &held) == -ENOENT ||
+	    !swvfs_dist_lock(file, &held, true, false, false))
+		return;
+	/* The filer may still have it. Keep it here as well, so that the next try
+	 * or the close gives it up. */
+	SWVFS_FL_TYPE(&held) = F_RDLCK;
+	SWVFS_FL_FLAGS(&held) &= ~(FL_EXISTS | FL_SLEEP);
+	locks_lock_file_wait(file, &held);
 }
 
 static int seaweedvfs_flock(struct file *file, int cmd, struct file_lock *fl)
