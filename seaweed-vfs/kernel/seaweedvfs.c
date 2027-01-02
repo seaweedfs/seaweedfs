@@ -3347,6 +3347,9 @@ static void swvfs_flush_before_unlock(struct file *file)
 				    err);
 }
 
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl,
+				bool granted);
+
 /* Distributed advisory locks (flock + fcntl POSIX byte-range): route the lock
  * through the daemon to the filer's lock service so it is honoured across
  * mounts, then mirror it into the VFS's local lock state so the kernel releases
@@ -3419,15 +3422,8 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 			 * re-fetch (same actions as a pushed invalidation). */
 			swvfs_drop_cached(file_inode(file));
 			err = locks_lock_file_wait(file, fl); /* record locally */
-			if (err && is_flock) {
-				/* Without a local lock no close would release it. */
-				struct file_lock held;
-
-				locks_init_lock(&held);
-				locks_copy_lock(&held, fl);
-				SWVFS_FL_TYPE(&held) = F_UNLCK;
-				swvfs_dist_lock(file, &held, true, false, false);
-			}
+			if (err && is_flock)
+				swvfs_give_up_flock(file, fl, true);
 			return err;
 		}
 		if (err == -EAGAIN && blocking) {
@@ -3441,8 +3437,10 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 
 /* A refused flock gives up the one it was to convert, as flock(2) does before it
  * waits or fails. Two holders of a shared lock that both want it exclusive would
- * otherwise keep each other from it for ever. */
-static void swvfs_give_up_flock(struct file *file, struct file_lock *fl)
+ * otherwise keep each other from it for ever. One that the filer has granted, and
+ * only this mount refuses, goes as well: no close would release it. */
+static void swvfs_give_up_flock(struct file *file, struct file_lock *fl,
+				bool granted)
 {
 	struct file_lock held;
 
@@ -3450,7 +3448,7 @@ static void swvfs_give_up_flock(struct file *file, struct file_lock *fl)
 	locks_copy_lock(&held, fl);
 	SWVFS_FL_TYPE(&held) = F_UNLCK;
 	SWVFS_FL_FLAGS(&held) |= FL_EXISTS;
-	if (locks_lock_file_wait(file, &held) == -ENOENT)
+	if (locks_lock_file_wait(file, &held) == -ENOENT && !granted)
 		return;
 	swvfs_flush_before_unlock(file);
 	if (!swvfs_dist_lock(file, &held, true, false, false))
@@ -3482,7 +3480,7 @@ static int seaweedvfs_flock(struct file *file, int cmd, struct file_lock *fl)
 			return -EINTR;
 		err = swvfs_dist_lock(file, fl, true, false, false);
 		if (err == -EAGAIN)
-			swvfs_give_up_flock(file, fl);
+			swvfs_give_up_flock(file, fl, false);
 		mutex_unlock(lock);
 		if (err != -EAGAIN || !blocking)
 			return err;
