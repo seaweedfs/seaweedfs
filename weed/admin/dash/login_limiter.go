@@ -27,8 +27,8 @@ type loginLimiter struct {
 	attempts map[[sha256.Size]byte]*loginAttempts
 }
 
-func loginAttemptKey(r *http.Request, username string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(remoteIP(r) + "\x00" + username))
+func loginAttemptKey(r *http.Request, filerGroup, username string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(remoteIP(r) + "\x00" + filerGroup + "\x00" + username))
 }
 
 // take counts an attempt and returns the window it counts in, or nil when the

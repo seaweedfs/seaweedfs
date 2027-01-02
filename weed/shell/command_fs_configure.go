@@ -68,7 +68,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	ttl := fsConfigureCommand.String("ttl", "", "assign writes with this ttl (e.g., 1m, 1h, 1d, 1w, 1y)")
 	diskType := fsConfigureCommand.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	fsync := fsConfigureCommand.Bool("fsync", false, "fsync for the writes; unset inherits from the parent path")
-	isReadOnly := fsConfigureCommand.Bool("readOnly", false, "disable writes")
+	isReadOnly := fsConfigureCommand.Bool("readOnly", false, "disable writes; a change of the quota of a bucket does not enable them again")
 	worm := fsConfigureCommand.Bool("worm", false, "write-once-read-many, written files are readonly; unset inherits from the parent path")
 	wormGracePeriod := fsConfigureCommand.Uint64("wormGracePeriod", 0, "grace period before worm is enforced, in seconds")
 	wormRetentionTime := fsConfigureCommand.Uint64("wormRetentionTime", 0, "retention time for a worm enforced file, in seconds")
@@ -166,6 +166,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 				fsConfigureCommand.Visit(func(f *flag.Flag) {
 					if f.Name == "readOnly" {
 						mergedConf.ReadOnly = *isReadOnly
+						mergedConf.ReadOnlyLocked = *isReadOnly
 					}
 				})
 			}

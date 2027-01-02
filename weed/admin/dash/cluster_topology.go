@@ -266,6 +266,7 @@ func (s *AdminServer) InvalidateCache() {
 	s.cachedTopology = nil
 	s.lastFilerUpdate = time.Now().Add(-s.filerCacheExpiration)
 	s.cachedFilers = nil
+	s.filersRetryAt = time.Time{}
 	s.lastCollectionStatsUpdate = time.Now().Add(-s.collectionStatsCacheThreshold)
 	s.collectionStatsCache = nil
 }

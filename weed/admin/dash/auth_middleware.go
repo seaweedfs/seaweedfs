@@ -38,15 +38,20 @@ func (s *AdminServer) HandleLogin(store sessions.Store, credentials Credentials)
 		loginUsername := r.FormValue("username")
 		loginPassword := r.FormValue("password")
 
-		attempt := loginAttemptKey(r, loginUsername)
-		taken := s.loginLimiter.take(attempt, time.Now())
+		ofAdmin := strings.EqualFold(loginUsername, credentials.AdminUser) || strings.EqualFold(loginUsername, credentials.ReadOnlyUser)
+		attempt := loginAttemptKey(r, "", loginUsername)
+		if !ofAdmin {
+			// each filer group has its own S3 users
+			attempt = loginAttemptKey(r, s.filerGroup, loginUsername)
+		}
+		taken := s.signIns().loginLimiter.take(attempt, time.Now())
 		if taken == nil {
 			redirectToLogin(w, r, "Too many failed logins. Please try again in a minute.")
 			return
 		}
 
 		if credentials.check(loginUsername, loginPassword) {
-			s.loginLimiter.reset(attempt)
+			s.signIns().loginLimiter.reset(attempt)
 			s.EndPortalSession(store, w, r)
 			if err := credentials.startSession(session, loginUsername); err != nil {
 				http.Redirect(w, r, prefix+"/login?error=Unable to create session. Please try again or contact administrator.", http.StatusSeeOther)
@@ -64,7 +69,7 @@ func (s *AdminServer) HandleLogin(store sessions.Store, credentials Credentials)
 		}
 
 		// A mistyped admin password must not reach the S3 gateway, not even as a signature.
-		if strings.EqualFold(loginUsername, credentials.AdminUser) || strings.EqualFold(loginUsername, credentials.ReadOnlyUser) {
+		if ofAdmin {
 			http.Redirect(w, r, prefix+"/login?error=Invalid credentials", http.StatusSeeOther)
 			return
 		}
@@ -72,12 +77,12 @@ func (s *AdminServer) HandleLogin(store sessions.Store, credentials Credentials)
 		portalSession, err := s.signInWithS3Key(r, loginUsername, loginPassword)
 		if err != nil {
 			if !errors.Is(err, errS3LoginRefused) {
-				s.loginLimiter.giveBack(taken)
+				s.signIns().loginLimiter.giveBack(taken)
 			}
 			redirectToLogin(w, r, portalLoginErrorMessage(err))
 			return
 		}
-		s.loginLimiter.reset(attempt)
+		s.signIns().loginLimiter.reset(attempt)
 		endAdminSession(session, w, r)
 		if err := s.startPortalSession(store, w, r, portalSession); err != nil {
 			glog.Errorf("Failed to save portal session: %v", err)

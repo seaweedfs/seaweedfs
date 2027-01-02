@@ -14,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc"
 )
 
 // OIDCProviderAuditEventType enumerates the lifecycle events emitted when an
@@ -102,7 +101,7 @@ func (m *MemoryAuditSink) Events() []*OIDCProviderAuditEvent {
 // the filename is `<unixnano>-<type>-<arnhash>.json`. For higher volumes,
 // switch to an append-only journal — the contract is just `Emit`.
 type FilerAuditSink struct {
-	grpcDialOption       grpc.DialOption
+	filerDialOption
 	basePath             string
 	filerAddressProvider func() string
 }

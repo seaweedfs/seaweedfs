@@ -25,13 +25,7 @@ var (
 )
 
 func flatPath(key abstract_sql.RowKey) string {
-	switch key.Directory {
-	case "":
-		return key.Name
-	case "/":
-		return "/" + key.Name
-	}
-	return key.Directory + "/" + key.Name
+	return abstract_sql.ChildPathPrefix(key.Directory) + key.Name
 }
 
 func (gen *SqlGenPostgresFlat) GetSqlInsert(tableName string, key abstract_sql.RowKey, meta []byte) (string, []interface{}) {
@@ -70,9 +64,10 @@ func (gen *SqlGenPostgresFlat) GetSqlDeleteFolderChildren(tableName string, dir 
 	if gen.ForceBinaryCollation {
 		path = `path COLLATE "C"`
 	}
-	base := strings.TrimSuffix(dir, "/")
+	from := abstract_sql.ChildPathPrefix(dir)
+	to, _ := abstract_sql.PrefixEnd(from)
 	return fmt.Sprintf(`DELETE FROM "%s" WHERE %s>=$1 AND %s<$2 AND directory=$3`, tableIdent(tableName), path, path),
-		[]interface{}{base + "/", base + "0", dir}
+		[]interface{}{from, to, dir}
 }
 
 // GetSqlDeleteInodePointers is for a kvTable of SqlGenPostgres's layout.
@@ -105,9 +100,10 @@ func (gen *SqlGenPostgresFlat) listChildren(tableName, op, dir, startFileName, p
 	if gen.ForceBinaryCollation {
 		path = `path COLLATE "C"`
 	}
-	base := strings.TrimSuffix(dir, "/")
+	from := abstract_sql.ChildPathPrefix(dir)
+	to, _ := abstract_sql.PrefixEnd(from)
 	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE %s%s$2 AND %s<$3 AND directory=$1 AND name like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), path, op, path, path),
-		[]interface{}{dir, base + "/" + startFileName, base + "0", abstract_sql.LikePattern(prefix), limit}
+		[]interface{}{dir, from + startFileName, to, abstract_sql.LikePattern(prefix), limit}
 }
 
 // GetSqlListPath leaves meta out of the rows below dir's children, which a

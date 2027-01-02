@@ -13,6 +13,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -32,7 +33,7 @@ func TestGetTxOrDBInternalSystemFolder(t *testing.T) {
 		{"/buckets/.system/owners/foo", true},
 	}
 	for _, c := range cases {
-		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren)
+		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren, true)
 		if err != nil {
 			t.Errorf("getTxOrDB(%s): unexpected error: %v", c.path, err)
 		}
@@ -49,7 +50,7 @@ func TestGetTxOrDBRealBucket(t *testing.T) {
 	store := &AbstractSqlStore{SupportBucketTable: true, dbs: map[string]bool{"mybucket": true}}
 	ctx := context.Background()
 
-	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false)
+	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false, true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -154,6 +155,42 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 }
 
+// A folder of /buckets whose name cannot be a bucket is empty: it does not stop a
+// walk over the buckets, and can be deleted. Nothing can be written into it.
+func TestFolderThatCannotBeABucketIsEmpty(t *testing.T) {
+	db, mock, err := sqlmock.New() // refuses every query
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AbstractSqlStore{DB: db, SupportBucketTable: true}
+	ctx := context.Background()
+
+	for _, dir := range []util.FullPath{"/buckets/" + DEFAULT_TABLE, "/buckets/My_Folder", "/buckets/My_Folder/sub"} {
+		if last, err := store.ListDirectoryEntries(ctx, dir, "", true, 10, nil); last != "" || err != nil {
+			t.Errorf("list %s: %q, %v", dir, last, err)
+		}
+		if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+			t.Errorf("delete the children of %s: %v", dir, err)
+		}
+		if err := store.DropInodePointers(ctx, dir, nil); err != nil {
+			t.Errorf("drop the inode pointers of %s: %v", dir, err)
+		}
+		if _, err := store.FindEntry(ctx, dir+"/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Errorf("find %s/a: %v", dir, err)
+		}
+		if err := store.DeleteEntry(ctx, dir+"/a"); err != nil {
+			t.Errorf("delete %s/a: %v", dir, err)
+		}
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: dir + "/a"}); !errors.Is(err, ErrInvalidBucketName) {
+			t.Errorf("insert %s/a: %v, want %v", dir, err, ErrInvalidBucketName)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
 // A bucket's table is dropped only if it holds entries: not one that lacks
 // their columns, and not while the database cannot tell.
 func TestDeleteTableChecksWhatItDrops(t *testing.T) {
@@ -206,7 +243,7 @@ func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	defer cancel()
 	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
 	uses := func(ctx context.Context, bucket string) error {
-		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false, true)
 		return err
 	}
 	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
@@ -374,7 +411,7 @@ func TestWritesUnderATransactionGoThroughIt(t *testing.T) {
 	if tx == nil {
 		t.Fatal("BeginTransaction context carries no *sql.Tx")
 	}
-	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false); db != TxOrDB(tx) {
+	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false, true); db != TxOrDB(tx) {
 		t.Fatalf("getTxOrDB under the transaction = %T, want its *sql.Tx", db)
 	}
 	if db := store.kvDB(txCtx); db != TxOrDB(tx) {

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -88,6 +89,49 @@ func TestGeneralScopedSubscriptionHidesRemoteRenameSourceKey(t *testing.T) {
 		if marker := source.GetExtended()[filer.ExtRemoteRenameSourceKey]; len(marker) == 0 {
 			t.Fatalf("redaction mutated the source event")
 		}
+	}
+}
+
+// The entries of a logged event are passed on without being decoded, but not to a
+// subscriber that something in them is hidden from.
+func TestScopedSubscriptionHidesRemoteRenameSourceKeyOfLoggedEvent(t *testing.T) {
+	for name, token := range map[string]string{
+		"general":   scopeSubscriptionToken(t, time.Minute, []string{"/t/allowed"}, nil),
+		"dedicated": string(security.GenJwtForMetadataSubscription(security.SigningKey(scopeSubscriptionSubscribeKey), 60, []string{"/t/allowed"})),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newScopeSubscriptionGRPCHarness(t, token)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			stream, err := h.client.SubscribeLocalMetadata(ctx, &filer_pb.SubscribeMetadataRequest{
+				ClientName: "scope-subscription-logged-event",
+				ClientId:   79,
+				PathPrefix: "/t/allowed",
+			})
+			if err != nil {
+				t.Fatalf("start subscription: %v", err)
+			}
+			entry := func(name string) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: name, Extended: map[string][]byte{
+					filer.ExtRemoteRenameSourceKey: []byte("/buckets/t1/source"),
+					"client-tag":                   []byte("keep"),
+				}}
+			}
+			appendScopeSubscriptionMetadataEvent(h.subscribeHarness, &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/t/allowed",
+				TsNs:              1,
+				EventNotification: &filer_pb.EventNotification{OldEntry: entry("old"), NewEntry: entry("new")},
+			})
+			notification := nextScopeSubscriptionEvent(t, stream).GetEventNotification()
+			for name, got := range map[string]*filer_pb.Entry{"old": notification.GetOldEntry(), "new": notification.GetNewEntry()} {
+				if got.GetName() != name || string(got.GetExtended()["client-tag"]) != "keep" {
+					t.Errorf("%s entry: %v", name, got)
+				}
+				if marker, found := got.GetExtended()[filer.ExtRemoteRenameSourceKey]; found {
+					t.Errorf("%s entry exposed remote rename source %q", name, marker)
+				}
+			}
+		})
 	}
 }
 
@@ -214,7 +258,7 @@ func (s *prefilledLocalMetadataServer) SubscribeLocalMetadata(req *filer_pb.Subs
 		errCh:    make(chan error, 1),
 		done:     make(chan struct{}),
 		canBatch: req.GetClientSupportsBatching(),
-		scope:    "local",
+		lag:      stats.FilerSubscribeDeliveryLagSeconds.WithLabelValues("local"),
 	}
 	for _, event := range s.events {
 		sender.sendCh <- event

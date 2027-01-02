@@ -39,6 +39,10 @@ func (store *IamGrpcStore) GetName() credential.CredentialStoreTypeName {
 	return credential.StoreTypeGrpc
 }
 
+func (store *IamGrpcStore) NewStore() credential.CredentialStore {
+	return &IamGrpcStore{}
+}
+
 func (store *IamGrpcStore) Initialize(configuration util.Configuration, prefix string) error {
 	if configuration != nil {
 		filerAddr := configuration.GetString(prefix + "filer")

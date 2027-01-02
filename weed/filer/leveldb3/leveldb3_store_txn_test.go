@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -313,4 +314,34 @@ func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
 	require.ErrorIs(t, err, leveldb.ErrNotFound)
+}
+
+// A transaction that empties a bucket leaves its DB for what comes after.
+func TestBucketEmptiedInATransaction(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx := context.Background()
+	old := []util.FullPath{"/buckets/x/a", "/buckets/x/sub/b"}
+	folder := namedFile("/buckets/x/sub", 0)
+	folder.Mode |= os.ModeDir
+	require.NoError(t, store.InsertEntry(ctx, folder))
+	for _, path := range old {
+		require.NoError(t, store.InsertEntry(ctx, namedFile(path, 1)))
+	}
+	for _, commits := range []bool{false, true} {
+		txCtx, err := store.BeginTransaction(ctx)
+		require.NoError(t, err)
+		require.NoError(t, store.DeleteFolderChildren(txCtx, "/buckets/x"))
+		require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/new", 1)))
+		if commits {
+			require.NoError(t, store.CommitTransaction(txCtx))
+		} else {
+			require.NoError(t, store.RollbackTransaction(txCtx))
+		}
+		for _, path := range append(old, folder.FullPath) {
+			_, err = store.FindEntry(ctx, path)
+			require.Equal(t, commits, errors.Is(err, filer_pb.ErrNotFound), "%s: %v", path, err)
+		}
+		_, err = store.FindEntry(ctx, "/buckets/x/new")
+		require.Equal(t, commits, err == nil, "%v", err)
+	}
 }

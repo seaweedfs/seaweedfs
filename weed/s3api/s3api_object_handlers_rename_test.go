@@ -328,7 +328,7 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
 	}
-	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 
 	dst := filerImpl.entries["/buckets/b/dst"]
 	require.Len(t, dst.GetChunks(), len(held))
@@ -364,6 +364,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
 		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
 		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
+		{"bucket made again", nil, filer_pb.ErrBucketDeleted.Error(), filer_pb.FilerError_BUCKET_DELETED, false, false, nil, s3err.ErrNoSuchBucket, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
@@ -387,7 +388,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
 				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
 			}
-			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 			require.Len(t, first.conds, 1, "the create was sent again")
 			if tc.ownStores {
 				require.Empty(t, next.conds, "the create was sent to the next filer")

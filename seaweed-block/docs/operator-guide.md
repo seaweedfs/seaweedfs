@@ -561,7 +561,7 @@ acts. The limits, as they show on a running system:
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
-  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  Namespace Not Ready with DNR clear, iSCSI BUSY). The host retries it for its retry budget (NVMe retries, the
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.

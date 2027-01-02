@@ -62,9 +62,9 @@ func vpdQuery(t *testing.T, h *iscsi.SCSIHandler, pageCode byte) []byte {
 // QA.A3.1 — §3.3 N3
 //
 // Asserts: VPD 0x00's advertised supported-pages list is EXACTLY
-// {0x00, 0x80, 0x83}. Stricter than sw's TestT2Batch10_5_InquiryVPD00
+// {0x00, 0x80, 0x83, 0xB0}. Stricter than sw's TestT2Batch10_5_InquiryVPD00
 // because we pin the set equality as a long-term invariant that
-// prevents future regressions where someone adds 0xB0/0xB2 to the
+// prevents future regressions where someone adds 0xB2 to the
 // advertised list without implementing them (which would cause
 // kernel log errors every probe cycle — the N3 failure mode).
 //
@@ -88,11 +88,11 @@ func TestT2V2Port_SCSI_InquiryVPD00_AdvertisesOnlyImplemented(t *testing.T) {
 	}
 	advertised := data[4 : 4+pageListLen]
 
-	// 2. Pin strict equality: advertised == {0x00, 0x80, 0x83}.
+	// 2. Pin strict equality: advertised == {0x00, 0x80, 0x83, 0xB0}.
 	//    Intentionally not ⊇ — if implementation adds new pages,
 	//    this test must be updated in the same commit and must add
 	//    the new page to the symmetric check below.
-	want := []byte{0x00, 0x80, 0x83}
+	want := []byte{0x00, 0x80, 0x83, 0xB0}
 	if !bytes.Equal(advertised, want) {
 		t.Fatalf("advertised pages = %x; want exactly %x (N3: advertised list MUST match implemented set)", advertised, want)
 	}
@@ -122,7 +122,7 @@ func TestT2V2Port_SCSI_InquiryVPD00_AdvertisesOnlyImplemented(t *testing.T) {
 
 	// 4. Defense-in-depth: pages NOT advertised must NOT serve.
 	//    If batch-10.5 §3.2 skip list ever regresses, this fires.
-	forbidden := []byte{0xB0, 0xB2}
+	forbidden := []byte{0xB2}
 	for _, page := range forbidden {
 		var cdb [16]byte
 		cdb[0] = 0x12

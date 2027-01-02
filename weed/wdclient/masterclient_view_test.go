@@ -277,7 +277,7 @@ func TestMasterClientVolumeServerViewKeepsARemovalFromAMessageSlowToApply(t *tes
 		removedAt: map[string]time.Time{"10.0.0.2:8080": arrived},
 	}
 
-	mc.heardWholeView("localhost:9333", arrived)
+	mc.heardWholeView("localhost:9333", arrived, false)
 	if got := mc.VolumeServerView().Servers; !slices.ContainsFunc(got, pb.ServerAddress("10.0.0.2:8080").Equals) {
 		t.Fatalf("view names %v, want the server whose removal the slow message brought", got)
 	}

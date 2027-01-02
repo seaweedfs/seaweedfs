@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 // The actions row ingestion authorizes on the table: a put needs all four.
@@ -27,6 +28,7 @@ type IngestTable struct {
 // caller that would hold the actions on it, so everyone else gets the same
 // refusal whether or not the table exists.
 func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient FilerClient, tableARN string, actions []string) (*IngestTable, error) {
+	r = r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 	bucketName, namespace, tableName, err := parseTableFromARN(tableARN)
 	if err != nil {
 		return nil, err

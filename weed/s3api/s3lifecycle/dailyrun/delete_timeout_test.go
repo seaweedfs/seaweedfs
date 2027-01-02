@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
@@ -15,6 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -152,4 +155,83 @@ func TestWalkerDispatcher_LimiterWaitDoesNotSpendDeleteTimeout(t *testing.T) {
 	d := &WalkerDispatcher{Client: c, Limiter: lim, DeleteTimeout: 100 * time.Millisecond}
 	err := d.Delete(context.Background(), sampleAction(t, s3lifecycle.ActionKindExpirationDays), &bootstrap.Entry{Path: "obj"})
 	require.NoError(t, err)
+}
+
+// hangingClient times out the deletes of some objects.
+type hangingClient struct {
+	recordingClient
+	hanging map[string]bool
+}
+
+func (c *hangingClient) LifecycleDelete(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+	if c.hanging[req.ObjectPath] {
+		return nil, status.Error(codes.DeadlineExceeded, "hangs")
+	}
+	return c.recordingClient.LifecycleDelete(ctx, req)
+}
+
+// Objects whose delete times out do not hold up the others. Three in a row are
+// a server that does not answer.
+func TestObjectsWhoseDeleteTimesOut(t *testing.T) {
+	const bucket = "bk"
+	entries := fixedShardEntries(t, bucket, 0, 6)
+	for name, tc := range map[string]struct {
+		hanging []int
+		want    []int
+		stops   bool
+	}{
+		"one":               {[]int{0}, []int{1, 2, 3, 4, 5}, false},
+		"two and two":       {[]int{0, 1, 3, 4}, []int{2, 5}, false},
+		"the server itself": {[]int{1, 2, 3}, []int{0}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hanging := map[string]bool{}
+			for _, i := range tc.hanging {
+				hanging[entries[i].Path] = true
+			}
+			var want []string
+			for _, i := range tc.want {
+				want = append(want, entries[i].Path)
+			}
+			runNow := time.Now().UTC()
+			evTime := runNow.Add(-48 * time.Hour)
+
+			t.Run("replay", func(t *testing.T) {
+				t.Parallel()
+				var responses []*filer_pb.SubscribeMetadataResponse
+				for i, e := range entries {
+					responses = append(responses, subscribeResponse(bucket, e.Path, evTime, evTime.UnixNano()+int64(i)))
+				}
+				client := &hangingClient{hanging: hanging}
+				cfg, seeded := replayConfig(t, bucket, runNow, client, responses, 0)
+				err := Run(context.Background(), cfg)
+				assert.Equal(t, tc.stops, err != nil, "%v", err)
+				assert.Equal(t, want, client.seenObjects())
+				wantCursor := seeded.TsNs
+				if first := tc.hanging[0]; first > 0 {
+					wantCursor = evTime.UnixNano() + int64(first) - 1
+				}
+				assert.Equal(t, wantCursor, cursorOf(t, cfg, 0).TsNs, "the cursor waits before the first one")
+				assert.Equal(t, 1, cfg.Stats.Summary().ShardsHalted)
+			})
+
+			t.Run("walk", func(t *testing.T) {
+				t.Parallel()
+				client := &hangingClient{hanging: hanging}
+				cfg, _ := replayConfig(t, bucket, runNow, client, nil, 0)
+				list := func(_ context.Context, _, _ string, cb func(*bootstrap.Entry) error) error {
+					for _, e := range entries {
+						if err := cb(&bootstrap.Entry{Path: e.Path, ModTime: evTime, IsLatest: true}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				_, err := WalkBuckets(context.Background(), cfg.Engine.Snapshot(), []int{0}, []string{bucket}, list, &WalkerDispatcher{Client: client}, nil, nil)
+				require.Error(t, err)
+				assert.Equal(t, tc.stops, !errors.Is(err, bootstrap.ErrUnresolved), "%v", err)
+				assert.Equal(t, want, client.seenObjects())
+			})
+		})
+	}
 }

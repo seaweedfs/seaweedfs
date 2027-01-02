@@ -201,6 +201,9 @@ func (s *Server) handleDropNamespace(w http.ResponseWriter, r *http.Request) {
 	bucket, ns := id.namespace()
 	err := s.dropNamespace(r, bucket, ns)
 	if err == nil {
+		if gateway, ok := s.authenticator.(s3tables.BucketActionPruner); ok && len(ns) == 0 {
+			gateway.PruneBucketActions(bucket)
+		}
 		writeJSON(w, http.StatusOK, DropNamespaceResponse{})
 		return
 	}

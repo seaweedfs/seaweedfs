@@ -12,7 +12,7 @@
 //!   Tail:
 //!     Checksum(4) + [if V3: AppendAtNs(8)] + Padding(0-7)
 
-use super::crc::CRC;
+use super::crc::{CRC, TOMBSTONE_CHECKSUM};
 use super::ttl::TTL;
 use crate::storage::types::*;
 
@@ -678,8 +678,10 @@ impl Needle {
             }
         }
 
-        // Compute checksum
-        self.checksum = CRC::new(&self.data);
+        // Compute checksum. The record of a delete keeps its own.
+        if !self.data.is_empty() || self.checksum != TOMBSTONE_CHECKSUM {
+            self.checksum = CRC::new(&self.data);
+        }
 
         // Tail: Checksum + [V3: AppendAtNs] + Padding
         buf.extend_from_slice(&self.checksum.0.to_be_bytes());
@@ -692,6 +694,16 @@ impl Needle {
         buf.extend(std::iter::repeat_n(0u8, padding));
 
         buf
+    }
+
+    /// Whether the record, which was read with its checksum, is that of a
+    /// delete. Older Go servers wrote the checksum of the deleted data into it.
+    /// Where they did not know that one, and in older Rust servers, it is the
+    /// same as the record of an empty file, and this is false. Mirrors Go's
+    /// Needle.IsTombstone.
+    pub fn is_tombstone(&self) -> bool {
+        let no_data = CRC::new(&[]);
+        self.size.0 == 0 && self.checksum != no_data && self.checksum.0 != no_data.legacy_value()
     }
 
     /// Total disk size of this needle including header, body, checksum, timestamp, and padding.

@@ -1,6 +1,13 @@
 package iscsi
 
-import "testing"
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
+	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
+)
 
 func TestCDBExpectedWriteBytes_Write16UsesUint64(t *testing.T) {
 	var cdb [16]byte
@@ -87,5 +94,26 @@ func TestSessionValidateWriteTransferLimitsAcceptsNegotiatedWrite(t *testing.T) 
 
 	if result, ok := s.validateWriteTransferLimits(req, 32*1024); !ok {
 		t.Fatalf("valid write rejected: status=0x%02x asc=0x%02x", result.Status, result.ASC)
+	}
+}
+
+// An initiator splits its commands by the Block Limits page. To a target that
+// names no limit QEMU sends the hole of an image as WRITEs of 16 MiB.
+func TestBlockLimitsNameTheLongestWriteTheTargetTakes(t *testing.T) {
+	h := NewSCSIHandler(HandlerConfig{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}), BlockSize: 4096})
+	r := h.HandleCommand(context.Background(), [16]byte{ScsiInquiry, 0x01, 0xB0, 0x00, 0xFF}, nil)
+	if r.Status != StatusGood || len(r.Data) != 64 || r.Data[1] != 0xB0 || binary.BigEndian.Uint16(r.Data[2:4]) != 60 {
+		t.Fatalf("Block Limits page: status=0x%02x asc=0x%02x data=%x", r.Status, r.ASC, r.Data)
+	}
+	longest := binary.BigEndian.Uint32(r.Data[8:12]) * h.BlockSize()
+	s := &Session{}
+	if _, ok := s.validateWriteTransferLimits(&PDU{}, longest); !ok {
+		t.Errorf("the page names %d bytes, and a WRITE of that length is refused", longest)
+	}
+	if _, ok := s.validateWriteTransferLimits(&PDU{}, longest+h.BlockSize()); ok {
+		t.Errorf("the page names %d bytes, and a longer WRITE is taken", longest)
+	}
+	if longest > maxReadBytes {
+		t.Errorf("the page names %d bytes, and a READ of that length is refused", longest)
 	}
 }

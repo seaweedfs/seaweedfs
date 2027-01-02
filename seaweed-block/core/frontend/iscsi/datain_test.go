@@ -105,23 +105,25 @@ func TestResidualOfFourGiBOrMoreStaysAnOverflow(t *testing.T) {
 	}
 }
 
+// The expected length is the initiator's number and can be any uint32. What a READ
+// returns stays within maxReadBytes, so a small buffer is enough here: one of 4 GiB
+// takes that much memory from every test on the machine.
 func TestDataInWriter_ReadUpToTheLargestExpectedLength(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("needs a 64-bit int")
-	}
 	const maxSeg = 262144
-	edtl := uint64(math.MaxUint32)
-	data := make([]byte, int(edtl))
+	data := make([]byte, 1<<20)
 	pdus := newDataInWriter(maxSeg).build(dataInReq(15, math.MaxUint32), SCSIResult{Status: StatusGood, Data: data})
-	if want := (len(data) + maxSeg - 1) / maxSeg; len(pdus) != want {
+	if want := len(data) / maxSeg; len(pdus) != want {
 		t.Fatalf("pdus=%d want %d", len(pdus), want)
 	}
 	last := pdus[len(pdus)-1]
 	if got := int(last.BufferOffset()) + len(last.DataSegment); got != len(data) {
 		t.Fatalf("last PDU ends at %d want %d", got, len(data))
 	}
-	if last.OpSpecific1()&FlagS == 0 || last.OpSpecific1()&(FlagO|FlagU) != 0 {
-		t.Fatalf("last flags=0x%02x want status and no residual", last.OpSpecific1())
+	if flags := last.OpSpecific1(); flags&(FlagS|FlagU) != FlagS|FlagU || flags&FlagO != 0 {
+		t.Fatalf("last flags=0x%02x want status and underflow only", flags)
+	}
+	if got, want := last.ResidualCount(), uint32(math.MaxUint32-len(data)); got != want {
+		t.Fatalf("residual=%d want %d", got, want)
 	}
 }
 

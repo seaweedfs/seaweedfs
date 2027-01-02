@@ -129,6 +129,7 @@ func runFilerRemoteGateway(cmd *Command, args []string) bool {
 	// read filer remote storage mount mappings
 	if detectErr := remoteGatewayOptions.collectRemoteStorageConf(); detectErr != nil {
 		fmt.Fprintf(os.Stderr, "read mount info: %v\n", detectErr)
+		SetCommandExitStatus(1)
 		return true
 	}
 
