@@ -28,6 +28,7 @@ const (
 	TusInfoFileName         = ".info"
 	TusConsumedFileName     = ".consumed"
 	TusChunkExt             = ".chunk"
+	tusFileMade             = "made" // content of the consumed marker once the file exists
 	TusExtensions           = "creation,creation-with-upload,termination,concatenation"
 	TusConcatPartial        = "partial"
 	TusConcatFinalPrefix    = "final;"
@@ -97,7 +98,7 @@ func (fs *FilerServer) tusSessionConsumedPath(uploadID string) string {
 // markTusSessionConsumed claims a session's chunks for a completed upload. With
 // exclusive set, a session already claimed by a concurrent request fails with
 // filer_pb.ErrEntryAlreadyExists so one partial cannot be consumed twice.
-func (fs *FilerServer) markTusSessionConsumed(ctx context.Context, uploadID string, exclusive bool) error {
+func (fs *FilerServer) markTusSessionConsumed(ctx context.Context, uploadID, content string, exclusive bool) error {
 	return fs.filer.CreateEntry(ctx, &filer.Entry{
 		FullPath: util.FullPath(fs.tusSessionConsumedPath(uploadID)),
 		Attr: filer.Attr{
@@ -107,6 +108,7 @@ func (fs *FilerServer) markTusSessionConsumed(ctx context.Context, uploadID stri
 			Uid:    OS_UID,
 			Gid:    OS_GID,
 		},
+		Content: []byte(content),
 	}, nil, exclusive, false, nil, true, fs.filer.MaxFilenameLength)
 }
 
@@ -120,7 +122,7 @@ func (fs *FilerServer) claimTusPartial(ctx context.Context, partial *TusSession)
 	pathLock := fs.entryLockTable.AcquireLock("tusClaim", sessionPath, util.ExclusiveLock)
 	defer fs.entryLockTable.ReleaseLock(sessionPath, pathLock)
 
-	if err := fs.markTusSessionConsumed(ctx, partial.ID, true); err != nil {
+	if err := fs.markTusSessionConsumed(ctx, partial.ID, "", true); err != nil {
 		return err
 	}
 	if err := fs.refreshTusSessionChunks(ctx, partial); err != nil {
@@ -493,10 +495,35 @@ func (fs *FilerServer) deleteTusSession(ctx context.Context, uploadID string) er
 	return nil
 }
 
+// removeFinishedTusSession removes the session of an upload whose chunks belong
+// to a file now. A session that cannot be removed stays until it expires, so it
+// records that the file was made: the file may be deleted or replaced by then.
+func (fs *FilerServer) removeFinishedTusSession(ctx context.Context, uploadID string) {
+	err := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(fs.tusSessionPath(uploadID)), true, false, false, false, nil, time.Time{})
+	if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+		return
+	}
+	glog.Warningf("Failed to cleanup TUS session directory %s: %v", uploadID, err)
+	if _, err := fs.readTusSessionInfo(ctx, uploadID); errors.Is(err, filer_pb.ErrNotFound) {
+		return
+	}
+	if err := fs.markTusSessionConsumed(ctx, uploadID, tusFileMade, false); err != nil {
+		glog.Errorf("TUS session %s stays without a record that its file was made: %v", uploadID, err)
+	}
+}
+
 // isTusFileMade reports whether an upload that has all its data already made its
 // file, which may have been replaced since. Making it again would bring back
 // chunks that were freed with it.
 func (fs *FilerServer) isTusFileMade(ctx context.Context, session *TusSession) (bool, error) {
+	marker, err := fs.filer.FindEntry(ctx, util.FullPath(fs.tusSessionConsumedPath(session.ID)))
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, err
+	}
+	consumed := err == nil
+	if consumed && string(marker.Content) == tusFileMade {
+		return true, nil
+	}
 	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(session.TargetPath))
 	if errors.Is(err, filer_pb.ErrNotFound) {
 		return false, nil
@@ -515,10 +542,7 @@ func (fs *FilerServer) isTusFileMade(ctx context.Context, session *TusSession) (
 			return true, nil
 		}
 	}
-	if entry.Attr.Mtime.UnixNano() <= lastUploadAt {
-		return false, nil
-	}
-	return fs.isTusSessionConsumed(ctx, session.ID)
+	return consumed && entry.Attr.Mtime.UnixNano() > lastUploadAt, nil
 }
 
 // completeTusUpload assembles all chunks and creates the final file
@@ -620,7 +644,7 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	// entry's chunks. If the entry creation then fails, the client retry re-runs
 	// completion; an abandoned marked session leaks its chunks instead of
 	// corrupting a live entry.
-	if err := fs.markTusSessionConsumed(ctx, session.ID, false); err != nil {
+	if err := fs.markTusSessionConsumed(ctx, session.ID, "", false); err != nil {
 		return fmt.Errorf("mark session consumed: %w", err)
 	}
 
@@ -657,10 +681,7 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	}
 
 	// Delete the session (but keep the chunks since they're now part of the final file)
-	sessionDirPath := util.FullPath(fs.tusSessionPath(session.ID))
-	if err := fs.filer.DeleteEntryMetaAndData(ctx, sessionDirPath, true, false, false, false, nil, time.Time{}); err != nil {
-		glog.V(1).Infof("Failed to cleanup TUS session directory %s: %v", session.ID, err)
-	}
+	fs.removeFinishedTusSession(ctx, session.ID)
 
 	glog.V(2).Infof("Completed TUS upload %s -> %s, size=%d, chunks=%d",
 		session.ID, session.TargetPath, session.Size, len(fileChunks))

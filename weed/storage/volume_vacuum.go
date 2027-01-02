@@ -835,6 +835,7 @@ func (v *Volume) makeupDiff(newDatFileName, newIdxFileName, oldDatFileName, oldI
 			fakeDelNeedle := new(needle.Needle)
 			fakeDelNeedle.Id = key
 			fakeDelNeedle.Cookie = 0x12345678
+			fakeDelNeedle.Checksum = needle.TombstoneChecksum
 			fakeDelNeedle.AppendAtNs = uint64(time.Now().UnixNano())
 			fakeDelOffset, _, _, appendErr := fakeDelNeedle.Append(dstDatBackend, v.Version())
 			if appendErr != nil {

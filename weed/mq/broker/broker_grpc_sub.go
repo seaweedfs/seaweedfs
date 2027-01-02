@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -54,7 +55,6 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 	isConnected := true
 
 	var counter int64
-	startPosition := b.getRequestPosition(req.GetInit())
 	imt := sub_coordinator.NewInflightMessageTracker(int(req.GetInit().SlidingWindowSize))
 
 	defer func() {
@@ -70,6 +70,11 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 		}
 	}()
+
+	startPosition, err := b.getRequestPosition(req.GetInit())
+	if err != nil {
+		return err
+	}
 
 	// Channel to handle seek requests - signals Subscribe loop to restart from new offset
 	seekChan := make(chan *mq_pb.SubscribeMessageRequest_SeekMessage, 1)
@@ -232,7 +237,7 @@ subscribeLoop:
 	return err
 }
 
-func (b *MessageQueueBroker) getRequestPosition(initMessage *mq_pb.SubscribeMessageRequest_InitMessage) (startPosition log_buffer.MessagePosition) {
+func (b *MessageQueueBroker) getRequestPosition(initMessage *mq_pb.SubscribeMessageRequest_InitMessage) (startPosition log_buffer.MessagePosition, err error) {
 	if initMessage == nil {
 		return
 	}
@@ -268,10 +273,15 @@ func (b *MessageQueueBroker) getRequestPosition(initMessage *mq_pb.SubscribeMess
 	}
 
 	// try to resume
-	if storedOffset, err := b.readConsumerGroupOffset(initMessage); err == nil {
+	storedOffset, err := b.readConsumerGroupOffset(initMessage)
+	if err == nil {
 		glog.V(0).Infof("resume from saved offset %v %v %v: %v", initMessage.Topic, initMessage.PartitionOffset.Partition, initMessage.ConsumerGroup, storedOffset)
 		startPosition = log_buffer.NewMessagePosition(storedOffset, -2)
 		return
+	}
+	if !errors.Is(err, filer_pb.ErrNotFound) {
+		// the group may have a position, so starting elsewhere would skip or repeat messages
+		return startPosition, fmt.Errorf("read position of consumer group %s: %w", initMessage.ConsumerGroup, err)
 	}
 
 	if offsetType == schema_pb.OffsetType_RESUME_OR_EARLIEST {
@@ -279,7 +289,7 @@ func (b *MessageQueueBroker) getRequestPosition(initMessage *mq_pb.SubscribeMess
 	} else if offsetType == schema_pb.OffsetType_RESUME_OR_LATEST {
 		startPosition = log_buffer.NewMessagePosition(time.Now().UnixNano(), -6)
 	}
-	return
+	return startPosition, nil
 }
 
 // getRequestPositionFromSeek converts a seek request to a MessagePosition

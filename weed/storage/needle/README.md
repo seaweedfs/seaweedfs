@@ -101,6 +101,7 @@ A Needle represents a file or data blob stored in a volume file. The layout dete
 - **Ttl**: 2 bytes, optional time-to-live.
 - **PairsSize/Pairs**: 2 bytes + variable, optional key-value pairs.
 - **Checksum**: 4 bytes, CRC32 checksum of the Needle data.
+  - A Needle with Size 0 is an empty file, or the record of a delete. That has the checksum `0xffffffff` instead of the one of no data. Older versions wrote the checksum of the deleted data, or the one of no data.
 - **Timestamp**: 8 bytes, append time (only in v3).
 - **Padding**: 0-7 bytes, to align the total Needle size to 8 bytes.
 

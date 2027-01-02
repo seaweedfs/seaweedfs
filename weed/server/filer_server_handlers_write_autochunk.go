@@ -66,7 +66,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
-		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
+		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists") || errors.Is(err, filer_pb.ErrBucketNameTaken):
 			writeJsonError(w, r, http.StatusConflict, err)
 		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
 			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
@@ -445,6 +445,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 	isAppend := isAppend(r)
 	isOffsetWrite := len(fileChunks) > 0 && fileChunks[0].Offset > 0
+	if len(fileChunks) == 0 {
+		// An empty body has no chunk that tells.
+		offset, _ := requestOffset(r)
+		isOffsetWrite = offset > 0
+	}
 	var existingEntry *filer.Entry
 	var existingSnapshot *filer_pb.Entry
 	var distributedLock *cluster.LiveLock
@@ -494,6 +499,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
+				return
+			}
+			if isOffsetWrite && len(fileChunks) == 0 && len(content) == 0 {
+				// Nothing to write: the file stays as it is.
+				filerResult = &FilerPostResult{Name: fileName, Size: int64(existingEntry.Size())}
 				return
 			}
 			entry = cloneEntryForAppend(existingEntry)

@@ -414,10 +414,10 @@ func TestPointerUpdateKeepsTheObjectAtTheFolder(t *testing.T) {
 			return s3a.updateLatestVersionAfterDeletion(context.Background(), "b", "a")
 		},
 		"suspended put": func(s3a *S3ApiServer) error {
-			return s3a.updateIsLatestFlagsForSuspendedVersioning("b", "a")
+			return s3a.updateIsLatestFlagsForSuspendedVersioning(context.Background(), "b", "a")
 		},
 		"put": func(s3a *S3ApiServer) error {
-			return s3a.updateLatestVersionInDirectory("b", "a", latest, "v_"+latest, version(latest))
+			return s3a.updateLatestVersionInDirectory(context.Background(), "b", "a", latest, "v_"+latest, version(latest))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

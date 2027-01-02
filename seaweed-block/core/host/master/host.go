@@ -158,9 +158,10 @@ type Host struct {
 	attest              *storeAttestations // primaries' attested write-ACK stores
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
-	gateNoteMu          sync.Mutex        // guards gateNoteLast, unplacedLast and gateReplaces
+	gateNoteMu          sync.Mutex        // guards gateNoteLast, unplacedLast, gateSaid and gateReplaces
 	unplacedLast        map[string]string // per volume without a placement, the reason last logged (noteUnplaced)
 	gateNoteLast        map[string]string // per kind, the last skip or drop a product-loop tick logged (noteGate)
+	gateSaid            map[string]uint64 // per volume, a hash of what the gate last said of it (logGate)
 	gateReplaces        []gateReplace     // this tick's replace decisions, reported after the submit (reportReplaces)
 	primaryLossMu       sync.Mutex        // guards primaryLoss
 	primaryLoss         primaryLosses     // per volume, the recorded loss of the current primary (primary_loss.go)
@@ -201,6 +202,9 @@ type Host struct {
 	unknownVolumes sync.Map
 	// loopSkip is the product loop's last full no-op tick (workspaceMu held).
 	loopSkip productLoopSkip
+	// placementsVerified has the number of replicas of each volume whose
+	// placement the last full pass verified (workspaceMu held).
+	placementsVerified map[string]int
 	// productLoopClock replaces time.Now in the product loop's skip decision (tests).
 	productLoopClock func() time.Time
 	// retirementMu serializes the background worker and explicit retirement passes.

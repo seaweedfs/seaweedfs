@@ -25,6 +25,11 @@ impl CRC {
     }
 }
 
+/// The checksum in the record that a delete appends. Nobody checks that of a
+/// record without data, and the record of an empty file has the one of no data,
+/// so the two can be told apart. Mirrors Go's needle.TombstoneChecksum.
+pub const TOMBSTONE_CHECKSUM: CRC = CRC(0xffff_ffff);
+
 impl From<u32> for CRC {
     fn from(v: u32) -> Self {
         CRC(v)

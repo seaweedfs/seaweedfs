@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	syncatomic "sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ type copyTestFiler struct {
 	stubFilerServer
 	signature int32
 	proxy     *copyTestProxy
-	lookups   atomic.Int64
+	lookups   syncatomic.Int64 // aligned on 32-bit too
 }
 
 func (s *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -39,7 +40,7 @@ func (s *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFile
 }
 
 func (s *copyTestFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	s.lookups.Inc()
+	s.lookups.Add(1)
 	return s.stubFilerServer.LookupDirectoryEntry(ctx, req)
 }
 

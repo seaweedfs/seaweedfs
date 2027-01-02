@@ -32,6 +32,7 @@ use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
     filer_client, master_client, volume_server_client,
 };
+use super::handlers::maybe_decompress_gzip;
 use super::store_ec::{ec_journals, journal_delete};
 use super::volume_server::VolumeServerState;
 
@@ -1304,6 +1305,16 @@ pub(crate) async fn wait_ec_decode_tail(state: &Arc<VolumeServerState>, vid: Vol
 }
 
 impl VolumeGrpcService {
+    /// The filer takes a bare "not found" for a needle that is already deleted,
+    /// so a delete whose volume has left this server needs an answer of its own.
+    fn volume_left(&self, vid: VolumeId) -> String {
+        let store = self.state.store.read().unwrap();
+        format!(
+            "volume {vid} not found on {}:{}, try again",
+            store.ip, store.port
+        )
+    }
+
     async fn batch_delete_files(
         self,
         req: volume_server_pb::BatchDeleteRequest,
@@ -1395,10 +1406,21 @@ impl VolumeGrpcService {
                     match found {
                         Ok(_) => {}
                         Err(e) => {
+                            let left = matches!(e, crate::storage::volume::VolumeError::NotFound)
+                                && !self
+                                    .state
+                                    .store
+                                    .read()
+                                    .unwrap()
+                                    .has_volume(file_id.volume_id);
                             results.push(volume_server_pb::DeleteResult {
                                 file_id: fid_str.clone(),
                                 status: 404,
-                                error: e.to_string(),
+                                error: if left {
+                                    self.volume_left(file_id.volume_id)
+                                } else {
+                                    e.to_string()
+                                },
                                 size: 0,
                                 version: 0,
                             });
@@ -1604,7 +1626,12 @@ impl VolumeGrpcService {
                             results.push(volume_server_pb::DeleteResult {
                                 file_id: fid_str.clone(),
                                 status: 500,
-                                error: e.to_string(),
+                                error: match e {
+                                    crate::storage::volume::VolumeError::NotFound => {
+                                        self.volume_left(file_id.volume_id)
+                                    }
+                                    e => e.to_string(),
+                                },
                                 size: 0,
                                 version: 0,
                             });
@@ -6157,6 +6184,16 @@ impl VolumeServer for VolumeGrpcService {
                 return Ok(Response::new(Box::pin(stream)));
             }
 
+            let compressed = n.is_compressed();
+            let mut data = n.data;
+            // What an upload only says is compressed is stored as it is.
+            if compressed && data.starts_with(&[0x1f, 0x8b]) {
+                data = disk_io::run(None, move || maybe_decompress_gzip(&data))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map_err(|e| Status::internal(format!("decompress fid {fid_str}: {e:?}")))?;
+            }
+
             let input = req.input_serialization.as_ref();
 
             // CSV input: no output (Go does nothing for CSV)
@@ -6168,7 +6205,7 @@ impl VolumeServer for VolumeGrpcService {
             // JSON input: process lines
             if input.is_some_and(|i| i.json_input.is_some()) {
                 let filter = req.filter.as_ref();
-                let data_str = String::from_utf8_lossy(&n.data);
+                let data_str = String::from_utf8_lossy(&data);
                 let mut records: Vec<u8> = Vec::new();
 
                 for line in data_str.lines() {
@@ -8407,7 +8444,7 @@ async fn drain_optional_copy_to_file(
 /// leaves a truncated shard or checksum file behind for a later reader to trip on.
 /// Puts the file names of a copy on disk: the source may be deleted as soon as
 /// the copy is reported done.
-fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
+pub(crate) fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
     for base_file_name in base_file_names {
         crate::storage::volume::fsync_dir(base_file_name)?;
     }
@@ -12742,6 +12779,64 @@ mod tests {
         }
         let dir = tmp.path().to_str().unwrap().to_string();
         (service, tmp, dir)
+    }
+
+    // A server that stops while it fetches a missing index must not keep an .ecx:
+    // it would mount the shards with it, and not fetch the index again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fetch_ec_index_puts_the_ecx_in_place_last() {
+        let (source_service, source_tmp) = make_local_service_with_volume("", None);
+        let src = source_tmp.path().to_str().unwrap().to_string();
+        let src_ecx = vec![9u8; 2 * NEEDLE_MAP_ENTRY_SIZE as usize];
+        std::fs::write(format!("{}/58.ecx", src), &src_ecx).unwrap();
+        std::fs::write(format!("{}/58.ecj", src), 7u64.to_be_bytes()).unwrap();
+        let src_vif = br#"{"version":3}"#.to_vec();
+        std::fs::write(format!("{}/58.vif", src), &src_vif).unwrap();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest, _dest_tmp, dir) = ec_copy_destination().await;
+        let ecx_path = format!("{}/58.ecx", dir);
+        let missing = crate::storage::store_ec_reconcile::EcVolumeMissingIndex {
+            collection: String::new(),
+            vid: VolumeId(58),
+            idx_dir: dir.clone(),
+            data_dir: dir.clone(),
+        };
+        let state = dest.state.clone();
+
+        // the merge of the .ecj, which follows the .ecx, waits for this lock
+        let store = dest.state.store.read().unwrap();
+        let fetch = tokio::spawn(async move {
+            let peers = [format!("127.0.0.1:1.{}", port)];
+            crate::server::store_ec::fetch_ec_index_from_peers(&state, &missing, &peers).await
+        });
+        let size = |path: &str| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let received = || size(&ecx_path).max(size(&format!("{}.copying", ecx_path)));
+        for _ in 0..6000 {
+            if received() == src_ecx.len() as u64 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = received();
+        let in_place = std::path::Path::new(&ecx_path).exists();
+        drop(store);
+        assert_eq!(received, src_ecx.len() as u64);
+        assert!(
+            !in_place,
+            "the .ecx is in place before the .ecj and the .vif"
+        );
+
+        assert!(fetch.await.unwrap());
+        assert_eq!(std::fs::read(&ecx_path).unwrap(), src_ecx);
+        assert_eq!(std::fs::read(format!("{}/58.vif", dir)).unwrap(), src_vif);
+        assert!(
+            sorted_dir_names(&dir)
+                .iter()
+                .all(|n| !n.ends_with(".copying")),
+            "{:?}",
+            sorted_dir_names(&dir)
+        );
     }
 
     // A source whose .ecx is 0 bytes must fail the copy without stranding a
@@ -23703,11 +23798,10 @@ mod tests {
         assert_eq!(resp.results[0].status, 202, "{:?}", resp.results[0].error);
     }
 
-    // Go says "volume N not found[ on host:port]" with the same statuses; the
-    // bare "not found" is kept on purpose: the filer skips it, whereas Go's
-    // text is booked permanent and outranks a retryable sibling replica.
+    // The filer takes a bare "not found" for a needle that is deleted already, and
+    // an older one drops a delete for good at Go's text without the "try again".
     #[tokio::test]
-    async fn test_batch_delete_on_missing_volume_says_not_found() {
+    async fn test_batch_delete_on_missing_volume_says_try_again() {
         let (service, _tmp) = make_local_service_with_volume("", None);
         for (skip_cookie_check, status) in [(false, 404), (true, 500)] {
             let resp = service
@@ -23721,7 +23815,11 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert_eq!(resp.results[0].status, status, "skip={skip_cookie_check}");
-            assert_eq!(resp.results[0].error, "not found");
+            let error = &resp.results[0].error;
+            assert!(
+                error.starts_with("volume 2 not found on ") && error.ends_with(", try again"),
+                "{error}"
+            );
         }
     }
 

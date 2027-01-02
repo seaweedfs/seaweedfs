@@ -7,6 +7,7 @@ on:
       - 'weed/mount/**'
       - 'weed/filer/**'
       - 'weed/cluster/**'
+      - '!weed/**/*_test.go'
       - 'test/samba/**'
       - '.github/workflows/samba-integration.yml'
   pull_request:
@@ -15,6 +16,7 @@ on:
       - 'weed/mount/**'
       - 'weed/filer/**'
       - 'weed/cluster/**'
+      - '!weed/**/*_test.go'
       - 'test/samba/**'
       - '.github/workflows/samba-integration.yml'
   workflow_dispatch:

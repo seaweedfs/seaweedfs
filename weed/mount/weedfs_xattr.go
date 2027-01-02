@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -118,6 +119,11 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if len(attr) == 0 {
 		return fuse.EINVAL
 	}
+	// Like checkName: no request can carry such a name, so the file it is set
+	// on could not be saved any more.
+	if !utf8.ValidString(attr) {
+		return fuse.Status(syscall.EILSEQ)
+	}
 	//validate attr value
 	if len(data) > MAX_XATTR_VALUE_SIZE {
 		if runtime.GOOS == "darwin" {
@@ -128,10 +134,12 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 
 	change := func(path util.FullPath, entry *filer_pb.Entry) fuse.Status {
+		wfs.keepDirMtime(input.NodeId, entry)
 		return applyXAttr(entry, input.Flags, attr, data)
 	}
 	retain := func(live, acked *filer_pb.Entry) {
 		retainXAttr(live, acked, XATTR_PREFIX+attr)
+		retainCtime(live, acked)
 	}
 	isACL, pending := attr == accessACL && runtime.GOOS == "linux", pendingXattr
 	if isACL {
@@ -303,9 +311,11 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && path != "" {
 		_, code := wfs.saveEntryAttributes(ctx, path, snapshot, 0, func(next *filer_pb.Entry) fuse.Status {
+			wfs.keepDirMtime(header.NodeId, next)
 			return removeXAttr(next, attr)
-		}, func(live, _ *filer_pb.Entry) {
+		}, func(live, acked *filer_pb.Entry) {
 			delete(live.Extended, XATTR_PREFIX+attr)
+			retainCtime(live, acked)
 		})
 		return code
 	}
@@ -324,6 +334,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 		entry = fh.entry.Entry
 	}
 
+	wfs.keepDirMtime(header.NodeId, entry)
 	if code := removeXAttr(entry, attr); code != fuse.OK {
 		return code
 	}
@@ -348,6 +359,7 @@ func removeXAttr(entry *filer_pb.Entry, attr string) fuse.Status {
 		return fuse.ENOATTR
 	}
 	delete(entry.Extended, XATTR_PREFIX+attr)
+	stampCtime(entry)
 	return fuse.OK
 }
 
@@ -371,6 +383,7 @@ func applyXAttr(entry *filer_pb.Entry, flags uint32, attr string, data []byte) f
 	// recycled once this handler returns. Copy before storing so a
 	// later request reusing the buffer cannot corrupt the value.
 	entry.Extended[XATTR_PREFIX+attr] = append([]byte(nil), data...)
+	stampCtime(entry)
 
 	return fuse.OK
 }

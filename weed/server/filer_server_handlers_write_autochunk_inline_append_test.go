@@ -194,7 +194,7 @@ func requireContentDigestKeys(t *testing.T, entry *filer.Entry) {
 	t.Helper()
 	for _, key := range filer_pb.S3ContentDigestKeys {
 		if string(entry.Extended[key]) != "stored" {
-			t.Fatalf("empty append dropped %s: %q", key, entry.Extended[key])
+			t.Fatalf("empty write dropped %s: %q", key, entry.Extended[key])
 		}
 	}
 }
@@ -755,6 +755,51 @@ func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
 		t.Fatalf("empty append dropped the MD5: %x", updated.Md5)
 	}
 	requireContentDigestKeys(t, updated)
+}
+
+func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/file.txt"
+	// so many small chunks that a write would merge them
+	var chunks []*filer_pb.FileChunk
+	for i := 0; i < 300; i++ {
+		chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%08x", i+1), Offset: int64(i) * 4, Size: 4})
+	}
+	for name, stored := range map[string]*filer.Entry{
+		"chunks": {Attr: filer.Attr{FileSize: 1200, Md5: util.Md5([]byte("old-"))}, Chunks: chunks},
+		"inline": {Attr: filer.Attr{FileSize: 4, Md5: util.Md5([]byte("old-"))}, Content: []byte("old-")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored.FullPath = util.FullPath(filePath)
+			stored.Mtime, stored.Crtime = time.Unix(1, 0), time.Unix(1, 0)
+			stored.Extended = contentDigestKeys()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			if err := store.InsertEntry(ctx, stored); err != nil {
+				t.Fatalf("insert entry: %v", err)
+			}
+			before, err := f.FindEntry(ctx, util.FullPath(filePath))
+			if err != nil {
+				t.Fatalf("find stored entry: %v", err)
+			}
+			want := proto.Clone(before.ToProtoEntry()).(*filer_pb.Entry)
+
+			fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+			r := httptest.NewRequest(http.MethodPut, filePath+"?offset=2", bytes.NewReader(nil))
+			recorder := httptest.NewRecorder()
+			fs.autoChunk(ctx, recorder, r, 0, &operation.StorageOption{})
+			if recorder.Code != http.StatusCreated {
+				t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+			}
+			after, err := f.FindEntry(ctx, util.FullPath(filePath))
+			if err != nil {
+				t.Fatalf("find entry: %v", err)
+			}
+			if got := after.ToProtoEntry(); !proto.Equal(got, want) {
+				t.Fatalf("an empty write changed the file to %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {

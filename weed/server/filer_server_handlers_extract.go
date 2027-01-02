@@ -123,9 +123,6 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		if detectErr != nil {
 			return nil, detectErr
 		}
-		if memberSO.DiskType == "" {
-			memberSO.DiskType = fs.option.DiskType
-		}
 		if util.IsEqualOrUnder(writePath, filer.DirectoryEtcRoot) {
 			memberSO.SaveInside = true
 		}

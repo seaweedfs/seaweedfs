@@ -748,7 +748,8 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 	)
 	// A change of the volume's store record re-sends the current fact: its
 	// descriptors carry the recorded stores (the same generation; the
-	// primary updates its peers' expected stores in place).
+	// primary updates its peers' expected stores in place). So does the
+	// report of a replica that had no fresh one: resolvePeers left it out.
 	var storesChanged <-chan struct{}
 	if s.host.attest != nil {
 		storesChanged = s.host.attest.watch(req.VolumeId)
@@ -1160,9 +1161,8 @@ func resolvePeers(slots []string, selfInfo adapter.AssignmentInfo, volumeID stri
 		}
 		// Else: fail-closed skip. Slot is declared in topology but
 		// neither authority nor observation has a usable address yet
-		// (cold-start before heartbeat lands, or replica down). The
-		// next emission (after the supporting replica heartbeats in)
-		// will include it.
+		// (cold-start before heartbeat lands, or replica down). Its
+		// next heartbeat re-sends the fact, which then includes it.
 	}
 	return peers
 }
@@ -1264,9 +1264,24 @@ func statusUnhealthyReplicas(obs *authority.ObservationHost, volumeID string, re
 func (h *Host) ingestHeartbeatRecordingHealth(msg authority.HeartbeatMessage) error {
 	h.healthMu.Lock()
 	defer h.healthMu.Unlock()
+	fresh := func(slot authority.HeartbeatSlot) bool {
+		_, ok := h.obs.Store().SlotFactOnServer(msg.ServerID, slot.VolumeID, slot.ReplicaID)
+		return ok
+	}
+	var unheard []authority.HeartbeatSlot // the peer lists leave these replicas out until this report
+	for _, slot := range msg.Slots {
+		if !fresh(slot) {
+			unheard = append(unheard, slot)
+		}
+	}
 	transitions, err := h.obs.IngestHeartbeatWithHealthTransitions(msg)
 	if err != nil {
 		return err
+	}
+	for _, slot := range unheard {
+		if fresh(slot) { // not from a clock that is behind by more than the window
+			h.attest.wake(slot.VolumeID)
+		}
 	}
 	for _, tr := range transitions {
 		if tr.New == "" {

@@ -328,7 +328,7 @@ func holdsSignedKeyV2(value string) bool {
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
-	bucket, ok := bucketFromVirtualHost(r.Host, iam.domain)
+	bucket, ok := bucketFromVirtualHost(r.Host, iam.hostNamesOf(r).domains)
 	if ok != isVirtualHostRoute(r) {
 		return "", s3err.ErrAccessDenied
 	}
