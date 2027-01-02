@@ -605,8 +605,9 @@ func runInitialSnapshot(
 	snapshotTsNs := time.Now().Add(-time.Minute).UnixNano()
 	glog.V(0).Infof("initialSnapshot: walking %s on %s -> %s (snapshotTsNs=%d, -1m skew margin applied)", sourcePath, grpcAddress, targetPath, snapshotTsNs)
 
-	// TraverseBfs fans the callback out across 5 worker goroutines, so counter
-	// updates and the progress-log gate need to be safe under concurrent access.
+	// The walk fans the callback out across 5 worker goroutines, each of which
+	// copies one file at a time, so counter updates and the progress-log gate
+	// need to be safe under concurrent access.
 	var entryCount, byteCount atomic.Int64
 	start := time.Now()
 	var logMu sync.Mutex
@@ -615,7 +616,7 @@ func runInitialSnapshot(
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	err := filer_pb.TraverseBfs(ctx, filerSource, util.NormalizePath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+	err := filer_pb.TraverseBfsWithWorkers(ctx, 5, filerSource, util.NormalizePath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 		parent := string(parentPath)
 		if !entry.IsCleanlyPlaced(parent) {
 			return nil

@@ -13,9 +13,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// TraverseBfs calls fn for each entry below parentPath. It lists 16 directories at the same
+// time, so as many calls of fn run at once. A directory comes before the entries in it.
 func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.FullPath, fn func(parentPath util.FullPath, entry *Entry) error) (err error) {
-	K := 5
+	return TraverseBfsWithWorkers(ctx, 16, filerClient, parentPath, fn)
+}
 
+// TraverseBfsWithWorkers is TraverseBfs with the given number of directories at the same
+// time, for an fn that copies the content of files.
+func TraverseBfsWithWorkers(ctx context.Context, workerCount int, filerClient FilerClient, parentPath util.FullPath, fn func(parentPath util.FullPath, entry *Entry) error) (err error) {
 	// callers hand in user-typed paths, and every entry is reported relative
 	// to this one, so a trailing slash must not reach the callback
 	parentPath = util.NormalizePath(string(parentPath))
@@ -56,7 +62,7 @@ func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.F
 
 	done := make(chan struct{})
 	var workers sync.WaitGroup
-	for i := 0; i < K; i++ {
+	for i := 0; i < workerCount; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()

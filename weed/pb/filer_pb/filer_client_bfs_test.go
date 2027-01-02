@@ -154,6 +154,56 @@ func TestReadDirAllEntriesStuckPagination(t *testing.T) {
 	}
 }
 
+// A directory costs a round trip, so the walk lists several at the same time.
+func TestTraverseBfsListsSeveralDirectoriesAtOnce(t *testing.T) {
+	visit := func(util.FullPath, *Entry) error { return nil }
+	for want, walk := range map[int]func(FilerClient) error{
+		16: func(c FilerClient) error { return TraverseBfs(context.Background(), c, "/", visit) },
+		5:  func(c FilerClient) error { return TraverseBfsWithWorkers(context.Background(), 5, c, "/", visit) },
+	} {
+		var mu sync.Mutex
+		running, most := 0, 0
+		allRunning := make(chan struct{})
+		server := &stubFiler{listings: func(req *ListEntriesRequest, send func(*Entry) error) error {
+			if req.Directory == "/" {
+				for i := 0; i < 3*want; i++ {
+					if err := send(&Entry{Name: fmt.Sprintf("d%02d", i), IsDirectory: true}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			mu.Lock()
+			if running++; running > most {
+				if most = running; most == want {
+					close(allRunning)
+				}
+			}
+			mu.Unlock()
+			select {
+			case <-allRunning:
+				time.Sleep(10 * time.Millisecond) // for one too many
+			case <-time.After(10 * time.Second):
+			}
+			mu.Lock()
+			running--
+			mu.Unlock()
+			return nil
+		}}
+		if err := walk(startStubFiler(t, server)); err != nil {
+			t.Fatal(err)
+		}
+		if most != want {
+			t.Errorf("listed %d directories at the same time, want %d", most, want)
+		}
+		for i := 0; i < 3*want; i++ {
+			if dir := fmt.Sprintf("/d%02d", i); server.listedCount(dir) != 1 {
+				t.Errorf("listed %s %d times, want once", dir, server.listedCount(dir))
+			}
+		}
+	}
+}
+
 // A start path with a trailing slash must still descend into subdirectories.
 func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 	server := &stubFiler{}
