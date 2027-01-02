@@ -446,8 +446,8 @@ func (s *lookupStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, e
 }
 
 // On a store that refuses conflicting commits, a delete looks a file up once, in the
-// transaction that deletes it. A folder or a name of a linked file is looked up outside of
-// it again, and so is what is not there.
+// transaction that deletes it. A folder is looked up once too, and what is not there again
+// outside of it.
 func TestDeleteLooksAFileUpOnce(t *testing.T) {
 	file := &Entry{FullPath: "/d/f", Attr: Attr{Mode: 0644, Mtime: time.Unix(1700000000, 0)}}
 	later := file.ShallowClone()
