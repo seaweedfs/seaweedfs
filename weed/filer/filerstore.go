@@ -290,6 +290,15 @@ type ExpiredLeftoverStore interface {
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
 }
 
+// ComparingDeleteStore is implemented by a store without transactions that can
+// delete an entry only if it still is what was looked at. The Redis stores do.
+type ComparingDeleteStore interface {
+	// DeleteEntryIf deletes the entry at fullpath if condition accepts it, unless
+	// it is written again before it goes, and reports whether the store then has
+	// nothing at fullpath.
+	DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *Entry) bool) (gone bool, err error)
+}
+
 type updateOnlyKey struct{}
 
 // WithUpdateOnly has the update of an entry that another filer on the store has

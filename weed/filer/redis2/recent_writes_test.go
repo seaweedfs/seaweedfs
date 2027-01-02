@@ -146,7 +146,9 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	forget()
-	store.deleteExpiredEntry(ctx, "/drive", "/drive/expired", "expired")
+	if gone, err := store.DeleteEntryIf(ctx, "/drive/expired", isLogicallyExpired); err != nil || !gone {
+		t.Fatalf("delete the expired entry: gone %v, %v", gone, err)
+	}
 	if exists, err := store.Client.Exists(ctx, store.getKey("/drive/expired")).Result(); err != nil || exists != 0 {
 		t.Fatalf("the expired entry was not deleted: %d, %v", exists, err)
 	}

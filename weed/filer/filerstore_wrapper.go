@@ -643,6 +643,17 @@ func (fsw *FilerStoreWrapper) expiredLeftoverStore(path util.FullPath) ExpiredLe
 	return leaving
 }
 
+// comparingDeleteStore returns the default store if it can delete an entry only
+// while that is unchanged (ComparingDeleteStore) and it holds the entry at path,
+// and nil otherwise.
+func (fsw *FilerStoreWrapper) comparingDeleteStore(path util.FullPath) ComparingDeleteStore {
+	comparing, ok := fsw.defaultStore.(ComparingDeleteStore)
+	if !ok || fsw.getActualStore(path) != fsw.defaultStore {
+		return nil
+	}
+	return comparing
+}
+
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
