@@ -2,6 +2,7 @@ package sub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -92,7 +93,7 @@ func (k *KafkaInput) initialize(hosts []string, topic string, offsetFile string,
 		} else {
 			offset += 1
 		}
-		partitionConsumer, err := k.consumer.ConsumePartition(topic, partition, offset)
+		partitionConsumer, err := k.consumePartition(partition, offset)
 		if err != nil {
 			return fmt.Errorf("consume kafka topic %q partition %d: %w", topic, partition, err)
 		}
@@ -100,15 +101,40 @@ func (k *KafkaInput) initialize(hosts []string, topic string, offsetFile string,
 			for {
 				select {
 				case err := <-partitionConsumer.Errors():
-					fmt.Println(err)
-				case msg := <-partitionConsumer.Messages():
-					k.messageChan <- msg
+					if err != nil {
+						glog.Errorf("%v", err)
+					}
+				case msg, ok := <-partitionConsumer.Messages():
+					if ok {
+						k.messageChan <- msg
+						continue
+					}
+					// sarama gives a partition up when it has no message at the next offset
+					glog.Errorf("kafka %s partition %d no longer has the next message, changes may be lost; resuming from the oldest", topic, partition)
+					for {
+						if partitionConsumer, err = k.consumePartition(partition, sarama.OffsetOldest); err == nil {
+							break
+						}
+						glog.Errorf("consume kafka topic %q partition %d: %v", topic, partition, err)
+						time.Sleep(time.Second)
+					}
 				}
 			}
 		}()
 	}
 
 	return nil
+}
+
+// consumePartition starts at offset, or at the oldest message if the topic does
+// not have that one: it is deleted, or the topic was made again.
+func (k *KafkaInput) consumePartition(partition int32, offset int64) (sarama.PartitionConsumer, error) {
+	partitionConsumer, err := k.consumer.ConsumePartition(k.topic, partition, offset)
+	if errors.Is(err, sarama.ErrOffsetOutOfRange) {
+		glog.Errorf("kafka %s partition %d does not have offset %d, changes may be lost; resuming from the oldest", k.topic, partition, offset)
+		return k.consumer.ConsumePartition(k.topic, partition, sarama.OffsetOldest)
+	}
+	return partitionConsumer, err
 }
 
 func (k *KafkaInput) ReceiveMessage() (key string, message *filer_pb.EventNotification, onSuccessFn func(), onFailureFn func(), err error) {
