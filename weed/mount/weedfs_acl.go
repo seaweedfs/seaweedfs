@@ -77,14 +77,16 @@ func (wfs *WFS) applyAccessACL(path util.FullPath, inode uint64, acl []byte, ent
 	// that may make the file final: the bits stay then, but an ACL that goes
 	// with them is taken, as other extended attributes are.
 	final, _ := wfs.wormEnforcedForEntry(path, entry)
+	wfs.keepDirMtime(inode, entry)
 	if !final || mode != entry.Attributes.FileMode&0o7777 {
 		chmod := aclChmod(inode)
 		chmod.Mode = mode
-		wfs.keepDirMtime(chmod, entry)
 		chmod.NodeId = 0 // keepRootACL sets those of the root
 		if code := wfs.applySetAttr(path, chmod, entry); code != fuse.OK {
 			return code
 		}
+	} else {
+		stampCtime(entry)
 	}
 	if len(acl) == minimalACLSize {
 		delete(entry.Extended, accessACLKey)
