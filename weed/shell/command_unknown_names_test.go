@@ -37,7 +37,8 @@ func commandEnvWithFiler(t *testing.T) *CommandEnv {
 	master.leader = startFakeDiscoveryMaster(t, master)
 	commandEnv, cancel := discoveryEnv(master.leader, 3*time.Second)
 	t.Cleanup(cancel)
-	commandEnv.option.FilerAddress = newFsDuTestCommandEnv(t, &stubFilerServer{}).FilerAddress()
+	master.filer = newFsDuTestCommandEnv(t, &stubFilerServer{}).FilerAddress()
+	commandEnv.option.FilerAddress = master.filer
 	return commandEnv
 }
 

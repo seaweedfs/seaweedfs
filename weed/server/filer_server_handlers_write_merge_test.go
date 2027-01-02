@@ -166,17 +166,18 @@ func TestAppendManifestRollbackRetainsCommittedData(t *testing.T) {
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
 	fs, _ := newInlineAppendUploadServer(t, f, 0, 4)
-	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount - 1)}}
+	// The chunks of a file with a hole are not merged.
+	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount)}}
 	for i := 0; i < MergeChunkMinCount-1; i++ {
 		entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{
-			FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i), Size: 1, SseType: 1,
+			FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i + 1), Size: 1,
 		})
 	}
 	if err := store.InsertEntry(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
 	f.Store = filer.NewFilerStoreWrapper(&inlineAppendFailUpdateStore{renameTestStore: store, err: errors.New("injected metadata failure")})
-	incoming := &filer_pb.FileChunk{FileId: "1,00001000", Size: 1, SseType: 1}
+	incoming := &filer_pb.FileChunk{FileId: "1,00001000", Size: 1}
 	r := httptest.NewRequest(http.MethodPut, "/manifest.txt?op=append", nil)
 	_, err, cleanup := fs.saveMetaData(ctx, r, "manifest.txt", "", &operation.StorageOption{}, 4<<20, nil, []*filer_pb.FileChunk{incoming}, 1, nil)
 	if err == nil {

@@ -183,9 +183,11 @@ func findConflict(locks []lockRange, proposed lockRange) (lockRange, bool) {
 
 // insertAndCoalesce inserts a lock for the given owner, replacing/splitting any
 // existing same-owner locks that overlap. Adjacent same-type locks are merged.
+// A write lock that becomes a read lock lets waiting readers in.
 // Caller must hold il.mu.
 func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 	owner := lk.Owner
+	downgraded := false
 
 	var kept []lockRange
 	for _, h := range il.locks {
@@ -220,6 +222,7 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 			continue
 		}
 		// Different type: truncate or split the existing lock.
+		downgraded = downgraded || lk.Typ == f_RDLCK
 		if h.Start < lk.Start {
 			// Left portion survives.
 			left := h
@@ -239,6 +242,9 @@ func insertAndCoalesce(il *inodeLocks, lk lockRange) {
 		return kept[i].Start < kept[j].Start
 	})
 	il.locks = kept
+	if downgraded {
+		wakeEligibleWaiters(il)
+	}
 }
 
 // removeLocks removes or splits matching locks in the given range.
@@ -444,6 +450,15 @@ func (plt *PosixLockTable) SetLkw(inode uint64, lk lockRange, cancel <-chan stru
 			insertAndCoalesce(il, lk)
 			il.mu.Unlock()
 			return fuse.OK
+		}
+		if lk.IsFlock {
+			// flock(2) gives the lock it converts up before it waits. Two
+			// holders of a shared lock that both want it exclusive would
+			// otherwise wait for each other.
+			removeLocks(il, func(held lockRange) bool {
+				return held.IsFlock && held.Owner == lk.Owner
+			}, 0, math.MaxUint64)
+			wakeEligibleWaiters(il)
 		}
 		// Register waiter with the requested lock details for selective waking.
 		waiter = &lockWaiter{requested: lk, ch: make(chan struct{})}

@@ -73,7 +73,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 		return parseErr
 	}
 
-	fileName := util.ResolvePath(*outputFileName)
+	fileName := commandEnv.outputFile(*outputFileName)
 	if fileName == "" {
 		t := time.Now()
 		fileName = fmt.Sprintf("%s-%4d%02d%02d-%02d%02d%02d.meta.gz",

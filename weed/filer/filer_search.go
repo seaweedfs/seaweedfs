@@ -9,16 +9,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// splitPattern splits pattern before its first wildcard.
 func splitPattern(pattern string) (prefix string, restPattern string) {
-	position := strings.Index(pattern, "*")
-	if position >= 0 {
-		return pattern[:position], pattern[position:]
+	position := strings.IndexAny(pattern, "*?")
+	if position < 0 {
+		position = len(pattern)
 	}
-	position = strings.Index(pattern, "?")
-	if position >= 0 {
-		return pattern[:position], pattern[position:]
-	}
-	return "", restPattern
+	return pattern[:position], pattern[position:]
 }
 
 // For now, prefix and namePattern are mutually exclusive
@@ -60,17 +57,16 @@ func (f *Filer) StreamListDirectoryEntries(ctx context.Context, p util.FullPath,
 		p = p[0 : len(p)-1]
 	}
 
-	prefixInNamePattern, restNamePattern := splitPattern(namePattern)
-	if prefixInNamePattern != "" {
+	if prefixInNamePattern, _ := splitPattern(namePattern); prefixInNamePattern != "" {
 		prefix = prefixInNamePattern
 	}
 	var missedCount int64
 
-	missedCount, lastFileName, err = f.doListPatternMatchedEntries(ctx, p, startFileName, inclusive, limit, prefix, restNamePattern, namePatternExclude, eachEntryFunc)
+	missedCount, lastFileName, err = f.doListPatternMatchedEntries(ctx, p, startFileName, inclusive, limit, prefix, namePattern, namePatternExclude, eachEntryFunc)
 
 	for missedCount > 0 && err == nil {
 		var refillLastFileName string
-		missedCount, refillLastFileName, err = f.doListPatternMatchedEntries(ctx, p, lastFileName, false, missedCount, prefix, restNamePattern, namePatternExclude, eachEntryFunc)
+		missedCount, refillLastFileName, err = f.doListPatternMatchedEntries(ctx, p, lastFileName, false, missedCount, prefix, namePattern, namePatternExclude, eachEntryFunc)
 		if refillLastFileName != "" {
 			lastFileName = refillLastFileName
 		}
@@ -79,13 +75,14 @@ func (f *Filer) StreamListDirectoryEntries(ctx context.Context, p util.FullPath,
 	return
 }
 
-func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath, startFileName string, inclusive bool, limit int64, prefix, restNamePattern string, namePatternExclude string, eachEntryFunc ListEachEntryFunc) (missedCount int64, lastFileName string, err error) {
+func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath, startFileName string, inclusive bool, limit int64, prefix, namePattern string, namePatternExclude string, eachEntryFunc ListEachEntryFunc) (missedCount int64, lastFileName string, err error) {
 
-	if len(restNamePattern) == 0 && len(namePatternExclude) == 0 {
+	if len(namePattern) == 0 && len(namePatternExclude) == 0 {
 		lastFileName, err = f.doListValidEntries(ctx, p, startFileName, inclusive, limit, prefix, eachEntryFunc)
 		return 0, lastFileName, err
 	}
 
+	_, restNamePattern := splitPattern(namePattern)
 	lastFileName, err = f.doListValidEntries(ctx, p, startFileName, inclusive, limit, prefix, func(entry *Entry) (bool, error) {
 		nameToTest := entry.Name()
 		if len(namePatternExclude) > 0 {
@@ -94,7 +91,7 @@ func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath
 				return true, nil
 			}
 		}
-		if len(restNamePattern) > 0 {
+		if len(namePattern) > 0 {
 			if matched, matchErr := filepath.Match(restNamePattern, nameToTest[len(prefix):]); matchErr == nil && !matched {
 				missedCount++
 				return true, nil

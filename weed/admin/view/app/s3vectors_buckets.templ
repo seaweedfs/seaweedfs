@@ -162,7 +162,7 @@ templ S3VectorsBuckets(data dash.S3VectorsBucketsData) {
 						alert(data.error || 'Failed to delete vector bucket');
 						return;
 					}
-					location.reload();
+					s3tBucketDeleted(deleteModal, data);
 				} catch (error) {
 					alert('Failed to delete vector bucket: ' + error.message);
 				}

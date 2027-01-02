@@ -17,14 +17,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// A change through a filer keeps what somebody else changed after the user was read.
-func TestIamGrpcStore_ChangeUserKeepsOtherChanges(t *testing.T) {
-	ctx := context.Background()
-	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cm.Shutdown()
+// newStoreOfFiler returns a store that reaches cm through the IAM service of a filer.
+func newStoreOfFiler(t *testing.T, cm *credential.CredentialManager) *IamGrpcStore {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -36,6 +31,18 @@ func TestIamGrpcStore_ChangeUserKeepsOtherChanges(t *testing.T) {
 	store := &IamGrpcStore{}
 	address := pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", listener.Addr().(*net.TCPAddr).Port))
 	store.SetFilerAddressFunc(func() pb.ServerAddress { return address }, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return store
+}
+
+// A change through a filer keeps what somebody else changed after the user was read.
+func TestIamGrpcStore_ChangeUserKeepsOtherChanges(t *testing.T) {
+	ctx := context.Background()
+	cm, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Shutdown()
+	store := newStoreOfFiler(t, cm)
 
 	const name = "change-user-erin"
 	if err := cm.CreateUser(ctx, &iam_pb.Identity{Name: name, PolicyNames: []string{"old"}}); err != nil {

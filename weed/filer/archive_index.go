@@ -77,9 +77,13 @@ type archiveSource struct {
 	ra      io.ReaderAt
 	left    int64
 	readErr error
+	opened  bool // the directory is read, what follows is members
 }
 
 func (s *archiveSource) ReadAt(p []byte, off int64) (int, error) {
+	if s.opened {
+		return s.ra.ReadAt(p, off)
+	}
 	if s.left -= int64(len(p)); s.left < 0 {
 		return 0, fmt.Errorf("its directory exceeds %d bytes", archiveMaxDirectoryBytes)
 	}
@@ -154,61 +158,88 @@ const (
 	zip64ExtraID          = 1
 )
 
-// readZipDirectory lists the regular files of a zip as archive/zip does. That
-// package allocates for every entry an archive has, or only claims to have,
-// before they can be counted, and an archive can have or claim millions.
-func readZipDirectory(ra io.ReaderAt, size int64) ([]*ArchiveMember, error) {
-	records, start, base, err := findZipDirectory(ra, size)
+// readZipDirectory lists the regular files of a zip as archive/zip does.
+func readZipDirectory(ra io.ReaderAt, size int64) (members []*ArchiveMember, err error) {
+	err = walkZipDirectory(ra, size, func(entry []byte, name string, extra []byte, base int64) error {
+		m, err := zipMember(entry, name, extra, base)
+		if m != nil {
+			members = append(members, m)
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	return members, nil
+}
+
+// walkZipDirectory goes through the entries of a zip that archive/zip would
+// find. That package allocates for every entry an archive has, or only claims to
+// have, before they can be counted, and an archive can have or claim millions.
+// visit may be nil.
+func walkZipDirectory(ra io.ReaderAt, size int64, visit func(entry []byte, name string, extra []byte, base int64) error) error {
+	records, start, base, err := findZipDirectory(ra, size)
+	if err != nil {
+		return err
+	}
 	r := bufio.NewReaderSize(io.NewSectionReader(ra, start, size-start), 64<<10)
-	var members []*ArchiveMember
 	var entry [zipEntryLen]byte
 	var names []byte
 	// The number of records can be cut to 16 bits, so read until they end.
 	count := 0
 	for ; ; count++ {
-		if _, err := io.ReadFull(r, entry[:]); err == io.EOF || err == io.ErrUnexpectedEOF {
+		if names, err = readZipEntry(r, entry[:], names); err == io.EOF {
 			break
 		} else if err != nil {
-			return nil, err
-		}
-		if binary.LittleEndian.Uint32(entry[:]) != zipEntrySignature {
-			break
+			return err
 		}
 		if count == ZipExtractMaxMembers {
-			return nil, fmt.Errorf("more than %d members", ZipExtractMaxMembers)
+			return fmt.Errorf("more than %d members", ZipExtractMaxMembers)
 		}
-		nameLen := int(binary.LittleEndian.Uint16(entry[28:]))
-		extraLen := int(binary.LittleEndian.Uint16(entry[30:]))
-		names = slices.Grow(names[:0], nameLen+extraLen)[:nameLen+extraLen]
-		if _, err := io.ReadFull(r, names); err != nil {
-			return nil, err
-		}
-		if _, err := r.Discard(int(binary.LittleEndian.Uint16(entry[32:]))); err != nil {
-			return nil, err
-		}
-		m, err := zipMember(entry[:], string(names[:nameLen]), names[nameLen:], base)
-		if err != nil {
-			return nil, err
-		}
-		if m != nil {
-			members = append(members, m)
+		if visit != nil {
+			nameLen := int(binary.LittleEndian.Uint16(entry[28:]))
+			if err := visit(entry[:], string(names[:nameLen]), names[nameLen:], base); err != nil {
+				return err
+			}
 		}
 	}
 	if uint16(count) != uint16(records) {
-		return nil, fmt.Errorf("%d members where %d are recorded", count, records)
+		return fmt.Errorf("%d members where %d are recorded", count, records)
 	}
-	return members, nil
+	return nil
 }
 
-// zipMember returns the member of a directory entry, or nil if it is none that
-// can be read: not a regular file, or over a limit or rule of extraction.
-func zipMember(entry []byte, name string, extra []byte, base int64) (*ArchiveMember, error) {
-	compressed := uint64(binary.LittleEndian.Uint32(entry[20:]))
-	size := uint64(binary.LittleEndian.Uint32(entry[24:]))
-	header := uint64(binary.LittleEndian.Uint32(entry[42:]))
+// readZipEntry reads a directory entry, and into names its name and extra
+// fields. The error is io.EOF where the entries end.
+func readZipEntry(r *bufio.Reader, entry, names []byte) ([]byte, error) {
+	if _, err := io.ReadFull(r, entry); err == io.ErrUnexpectedEOF {
+		return names, io.EOF
+	} else if err != nil {
+		return names, err
+	}
+	if binary.LittleEndian.Uint32(entry) != zipEntrySignature {
+		return names, io.EOF
+	}
+	n := int(binary.LittleEndian.Uint16(entry[28:])) + int(binary.LittleEndian.Uint16(entry[30:]))
+	names = slices.Grow(names[:0], n)[:n]
+	_, err := io.ReadFull(r, names)
+	if err == nil {
+		_, err = r.Discard(int(binary.LittleEndian.Uint16(entry[32:])))
+	}
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return names, err
+}
+
+// zipSizes returns the sizes of a directory entry and the offset of its local
+// header, from the zip64 fields where they do not fit. As in archive/zip, each
+// field has the sizes again, but the offset only until one has told it.
+func zipSizes(entry, extra []byte) (size, compressed, header uint64, err error) {
+	size = uint64(binary.LittleEndian.Uint32(entry[24:]))
+	compressed = uint64(binary.LittleEndian.Uint32(entry[20:]))
+	header = uint64(binary.LittleEndian.Uint32(entry[42:]))
+	wideSize, wideCompressed := size == math.MaxUint32, compressed == math.MaxUint32
 	for len(extra) >= 4 {
 		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
 		if extra = extra[4:]; n > len(extra) {
@@ -216,17 +247,30 @@ func zipMember(entry []byte, name string, extra []byte, base int64) (*ArchiveMem
 		}
 		if id == zip64ExtraID {
 			field := extra[:n]
-			for _, v := range []*uint64{&size, &compressed, &header} {
-				if *v != math.MaxUint32 {
+			for _, v := range []struct {
+				value *uint64
+				wide  bool
+			}{{&size, wideSize}, {&compressed, wideCompressed}, {&header, header == math.MaxUint32}} {
+				if !v.wide {
 					continue
 				}
 				if len(field) < 8 {
-					return nil, fmt.Errorf("damaged entry of %q", name)
+					return 0, 0, 0, errors.New("damaged zip64 field")
 				}
-				*v, field = binary.LittleEndian.Uint64(field), field[8:]
+				*v.value, field = binary.LittleEndian.Uint64(field), field[8:]
 			}
 		}
 		extra = extra[n:]
+	}
+	return size, compressed, header, nil
+}
+
+// zipMember returns the member of a directory entry, or nil if it is none that
+// can be read: not a regular file, or over a limit or rule of extraction.
+func zipMember(entry []byte, name string, extra []byte, base int64) (*ArchiveMember, error) {
+	size, compressed, header, err := zipSizes(entry, extra)
+	if err != nil {
+		return nil, fmt.Errorf("damaged entry of %q: %w", name, err)
 	}
 
 	f := zip.File{FileHeader: zip.FileHeader{
@@ -253,19 +297,9 @@ func zipMember(entry []byte, name string, extra []byte, base int64) (*ArchiveMem
 // where it starts, and what to add to the offsets in it, which do not count
 // data put in front of the zip.
 func findZipDirectory(ra io.ReaderAt, size int64) (records uint64, start, base int64, err error) {
-	end, tail := int64(-1), []byte(nil)
-	for _, n := range []int64{1 << 10, zipEndLen + math.MaxUint16} {
-		tail = make([]byte, min(n, size))
-		if _, err := ra.ReadAt(tail, size-int64(len(tail))); err != nil && err != io.EOF {
-			return 0, 0, 0, err
-		}
-		if i := findZipEnd(tail); i >= 0 {
-			end, tail = size-int64(len(tail)-i), tail[i:]
-			break
-		}
-	}
-	if end < 0 {
-		return 0, 0, 0, errors.New("no directory")
+	end, tail, err := readZipEnd(ra, size)
+	if err != nil {
+		return 0, 0, 0, err
 	}
 	records = uint64(binary.LittleEndian.Uint16(tail[10:]))
 	length := uint64(binary.LittleEndian.Uint32(tail[12:]))
@@ -276,7 +310,9 @@ func findZipDirectory(ra io.ReaderAt, size int64) (records uint64, start, base i
 		if _, err := ra.ReadAt(locator[:], at); err != nil && err != io.EOF {
 			return 0, 0, 0, err
 		}
-		if binary.LittleEndian.Uint32(locator[:]) == zip64LocatorSignature {
+		// An archive of several disks is none that archive/zip takes for zip64.
+		if binary.LittleEndian.Uint32(locator[:]) == zip64LocatorSignature &&
+			binary.LittleEndian.Uint32(locator[4:]) == 0 && binary.LittleEndian.Uint32(locator[16:]) == 1 {
 			end = int64(binary.LittleEndian.Uint64(locator[8:]))
 			if end < 0 || end > size-zip64EndLen {
 				return 0, 0, 0, errors.New("damaged directory")
@@ -304,15 +340,32 @@ func findZipDirectory(ra io.ReaderAt, size int64) (records uint64, start, base i
 	if base > 0 {
 		// Some archives record a wrong length. The offset is right if it leads
 		// to an entry.
-		var signature [4]byte
-		if _, err := ra.ReadAt(signature[:], int64(offset)); err != nil && err != io.EOF {
-			return 0, 0, 0, err
+		var entry [zipEntryLen]byte
+		r := bufio.NewReader(io.NewSectionReader(ra, int64(offset), size-int64(offset)))
+		names, err := readZipEntry(r, entry[:], nil)
+		if err == nil {
+			_, _, _, err = zipSizes(entry[:], names[binary.LittleEndian.Uint16(entry[28:]):])
 		}
-		if binary.LittleEndian.Uint32(signature[:]) == zipEntrySignature {
+		if err == nil {
 			start, base = int64(offset), 0
 		}
 	}
 	return records, start, base, nil
+}
+
+// readZipEnd returns where the end record of a zip starts, and the archive from
+// there on.
+func readZipEnd(ra io.ReaderAt, size int64) (end int64, tail []byte, err error) {
+	for _, n := range []int64{1 << 10, zipEndLen + math.MaxUint16} {
+		tail = make([]byte, min(n, size))
+		if _, err := ra.ReadAt(tail, size-int64(len(tail))); err != nil && err != io.EOF {
+			return 0, nil, err
+		}
+		if i := findZipEnd(tail); i >= 0 {
+			return size - int64(len(tail)-i), tail[i:], nil
+		}
+	}
+	return 0, nil, errors.New("no directory")
 }
 
 // findZipEnd returns where the end record of a zip starts in its last bytes, -1

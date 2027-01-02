@@ -35,6 +35,44 @@ func TestIdentityIsNamedAfterTheEntry(t *testing.T) {
 	}
 }
 
+// A user is searched for anonymously or as bindDN, whoever logged in before.
+func TestUserSearchIsNotBoundAsTheLastUser(t *testing.T) {
+	const user = "uid=alice,dc=example,dc=org"
+	for _, bindDN := range []string{"", "cn=service"} {
+		t.Run(bindDN, func(t *testing.T) {
+			searches := make(chan string, 10)
+			p := NewLDAPProvider("directory")
+			require.NoError(t, p.Initialize(&LDAPConfig{
+				Server:       ldaptest.StartDirectory(t, func(boundAs string) { searches <- boundAs }),
+				BaseDN:       "dc=example,dc=org",
+				UserFilter:   "(uid=%s)",
+				GroupFilter:  "(member=%s)",
+				BindDN:       bindDN,
+				BindPassword: "password",
+			}))
+			defer p.Close()
+
+			// without bindDN, the groups are searched for as the user who logs in
+			groupsAs := bindDN
+			if bindDN == "" {
+				groupsAs = user
+			}
+			for range 2 {
+				_, err := p.Authenticate(context.Background(), "alice:password")
+				require.NoError(t, err)
+				assert.Equal(t, bindDN, <-searches, "user search of Authenticate")
+				assert.Equal(t, groupsAs, <-searches, "group search of Authenticate")
+
+				_, err = p.GetUserInfo(context.Background(), "alice")
+				require.NoError(t, err)
+				assert.Equal(t, bindDN, <-searches, "user search of GetUserInfo")
+				assert.Equal(t, bindDN, <-searches, "group search of GetUserInfo")
+			}
+			assert.Len(t, p.pool.conns, 1)
+		})
+	}
+}
+
 func TestUIDAttributeDefaultsToTheSearchedOne(t *testing.T) {
 	tests := []struct {
 		filter     string

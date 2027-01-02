@@ -90,6 +90,9 @@ func (s *AdminServer) recordDashboardSample() {
 
 // GetDashboardTrends builds the trend cards from the current ring buffer.
 func (s *AdminServer) GetDashboardTrends() DashboardTrends {
+	if s.clusterServer != nil {
+		return s.clusterServer.GetDashboardTrends()
+	}
 	s.dashSamplesMu.Lock()
 	samples := make([]dashSample, len(s.dashSamples))
 	copy(samples, s.dashSamples)
