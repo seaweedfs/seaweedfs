@@ -381,3 +381,60 @@ func TestLinkEntryOnAFilerThatLagsBehind(t *testing.T) {
 		t.Errorf("the file's last event counts %d names at %d, after the new name's at %d; want 4", count, source.GetTsNs(), created.TsNs)
 	}
 }
+
+// The owner of a link keeps its own store, and has an older copy of the file, or
+// none, when the link is passed on right after a write.
+func TestForwardedLinkWaitsForTheLatestContent(t *testing.T) {
+	ctx := context.Background()
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.filer.Store = filer.NewFilerStoreWrapper(newMapStore(t))
+		filer.CountLinksForTesting(fs.filer)
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsB.filer, c.addrB, c.dial)
+	c.fsB.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrA)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links"}
+
+	for _, known := range []string{"", "old"} {
+		t.Run("owner has "+known, func(t *testing.T) {
+			path := util.NewFullPath(r.dir, r.nameOwnedBy("x"+known, c.addrB))
+			file := func(content string, commitTsNs int64) *filer.Entry {
+				return &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0o644, Inode: 77, Crtime: time.Now(), Mtime: time.Now()}, Content: []byte(content), CommitTsNs: commitTsNs}
+			}
+			now := time.Now().UnixNano()
+			if known != "" {
+				if err := c.fsB.filer.Store.InsertEntry(ctx, file(known, now-1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.fsA.filer.Store.InsertEntry(ctx, file("new", now)); err != nil {
+				t.Fatal(err)
+			}
+			replayed := make(chan error, 1)
+			time.AfterFunc(100*time.Millisecond, func() { replayed <- c.fsB.filer.Store.InsertEntry(ctx, file("new", now)) })
+
+			resp, err := r.linkEntry(c.addrA, 77, path.Name(), r.nameOwnedBy("y"+known, c.addrB))
+			if replayErr := <-replayed; replayErr != nil {
+				t.Fatal(replayErr)
+			}
+			if err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+				t.Fatalf("link: %v %v", resp, err)
+			}
+			if content := resp.Source.GetMetadataEvent().GetEventNotification().GetNewEntry().GetContent(); string(content) != "new" {
+				t.Errorf("the link is of %q", content)
+			}
+		})
+	}
+
+	// older than what the sender has, and nothing tells that it stays so
+	path := util.NewFullPath(r.dir, r.nameOwnedBy("z", c.addrB))
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := c.fsB.awaitLinkSource(short, path, 1); status.Code(err) != codes.Unavailable {
+		t.Errorf("a change that does not arrive: %v, want Unavailable", err)
+	}
+}

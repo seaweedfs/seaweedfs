@@ -630,6 +630,7 @@ message LinkEntryRequest {
     string new_name = 5;
     repeated int32 signatures = 6;
     bool is_moved = 7; // set on a forwarded request so the owner applies it locally
+    int64 old_commit_ts_ns = 8; // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 }
 // A file that is not there is NOT_FOUND, another one than inode
 // FAILED_PRECONDITION, and one that never holds still ABORTED.

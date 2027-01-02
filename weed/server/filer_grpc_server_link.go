@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,11 +36,19 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
 			return nil, err
 		}
+		if err := fs.awaitLinkSource(ctx, oldPath, req.OldCommitTsNs); err != nil {
+			return nil, err
+		}
 	} else {
 		var ownerResp *filer_pb.LinkEntryResponse
 		key := entryRouteKey(oldPath)
 		if handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
-			req.IsMoved = true
+			req.IsMoved, req.OldCommitTsNs = true, 0
+			if fs.ownerKeepsOwnStore(key) {
+				if stored, e := fs.filer.Store.FindEntry(ctx, oldPath); e == nil {
+					req.OldCommitTsNs = stored.CommitTsNs
+				}
+			}
 			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				forwarded, e := client.LinkEntry(withCallerAuthContext(ctx), req)
 				if e != nil {
@@ -129,6 +138,43 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		return &filer_pb.LinkEntryResponse{Source: source, Created: created}, nil
 	}
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
+}
+
+// awaitLinkSource waits until the file at path is here as it was committed at
+// commitTsNs on the filer that passed its link on. Plain creates and updates stay
+// on the filer that gets them: linked from an older copy, the file would lose the
+// last write everywhere. Once all changes of the other filers have arrived, what
+// is here is newer, or the file is gone.
+func (fs *FilerServer) awaitLinkSource(ctx context.Context, path util.FullPath, commitTsNs int64) error {
+	arrivedHere := func() bool {
+		stored, err := fs.filer.Store.FindEntry(ctx, path)
+		return err == nil && stored.CommitTsNs >= commitTsNs
+	}
+	if commitTsNs == 0 || fs.filer.MetaAggregator == nil || arrivedHere() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownerEventsCatchUpCap)
+	defer cancel()
+	peersArrived := make(chan error, 1)
+	go func() { peersArrived <- fs.awaitPeerEvents(ctx) }()
+	poll := time.NewTicker(ownerEventsPollInterval)
+	defer poll.Stop()
+	var unknown error
+	for {
+		select {
+		case unknown = <-peersArrived:
+			if unknown == nil {
+				return nil
+			}
+			peersArrived = nil // the change may still arrive
+		case <-poll.C:
+			if arrivedHere() {
+				return nil
+			}
+		case <-ctx.Done():
+			return status.Errorf(codes.Unavailable, "link %s: its last change has not arrived: %v", path, cmp.Or(unknown, ctx.Err()))
+		}
+	}
 }
 
 // publishLinkCount logs the file once more when the event of its new name counts
