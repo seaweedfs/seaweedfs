@@ -42,11 +42,28 @@ func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) err
 	return s.racingStore.UpdateEntry(ctx, entry)
 }
 
+// takenOnceFoundStore is a shared store that stores every update and cannot tell that the
+// entry is gone. Another filer acts right after the first lookup of the file.
+type takenOnceFoundStore struct {
+	*racingStore
+	act func()
+}
+
+func (s *takenOnceFoundStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	entry, err := s.racingStore.FindEntry(ctx, p)
+	if act := s.act; act != nil && p == "/ckpt/old/f" {
+		s.act = nil
+		act()
+	}
+	return entry, err
+}
+
 // A file is written over one that another filer renames or deletes at that moment,
 // together with its folder. What is new is stored at the name, as by a create that
 // comes later. What goes on with the old chunks is refused: they belong to the renamed
 // file, which keeps them. A store that refuses conflicting commits reads the file once
-// more in the transaction that writes it, and the other filer acts right before that.
+// more in the transaction that writes it, and the other filer acts right before that. With
+// a store that cannot tell that the file is gone, the read before the update does.
 func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 	const first, second, covered = "3,01637037d6", "4,02637037d6", "5,03637037d6"
 	swapNotificationQueue(t, &captureQueue{})
@@ -64,9 +81,11 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 		by      func(h *racingFilers) error
 		renames bool
 		refuses bool // the store refuses conflicting commits
+		silent  bool // the store cannot tell that the file is gone
 	}{
-		{"renamed", rename, true, false}, {"deleted", remove, false, false},
-		{"renamed before the transaction", rename, true, true}, {"deleted before the transaction", remove, false, true},
+		{"renamed", rename, true, false, false}, {"deleted", remove, false, false, false},
+		{"renamed before the transaction", rename, true, true, false}, {"deleted before the transaction", remove, false, true, false},
+		{"renamed once found", rename, true, false, true}, {"deleted once found", remove, false, false, true},
 	} {
 		for _, tc := range []struct {
 			name      string
@@ -136,6 +155,8 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 				}
 				if take.refuses {
 					meanwhile(store, "/ckpt/old/f", 1, act)
+				} else if take.silent {
+					h.b.filer.Store = filer.NewFilerStoreWrapper(&takenOnceFoundStore{racingStore: &racingStore{shared}, act: act})
 				} else {
 					h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: act})
 				}
