@@ -18,6 +18,14 @@ import (
 	"google.golang.org/grpc"
 )
 
+const (
+	// masterWait is how long a request waits for a master before it makes do with
+	// the filers known from before.
+	masterWait = 10 * time.Second
+	// masterRetryDelay keeps the requests after it from waiting as long, each in turn.
+	masterRetryDelay = 5 * time.Second
+)
+
 // WithMasterClient executes a function with a master client connection
 func (s *AdminServer) WithMasterClient(f func(client master_pb.SeaweedClient) error) error {
 	return s.masterClient.WithClient(context.Background(), false, f)
@@ -88,11 +96,16 @@ func (s *AdminServer) getDiscoveredFilers() []string {
 	if time.Since(s.lastFilerUpdate) < s.filerCacheExpiration && len(s.cachedFilers) > 0 {
 		return s.cachedFilers
 	}
+	if time.Now().Before(s.filersRetryAt) {
+		return s.cachedFilers
+	}
 
 	// Discover filers from masters
+	ctx, cancel := context.WithTimeout(context.Background(), masterWait)
+	defer cancel()
 	var filers []string
-	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.FilerType))
+	err := s.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.ListClusterNodes(ctx, s.listClusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
 		}
@@ -105,9 +118,10 @@ func (s *AdminServer) getDiscoveredFilers() []string {
 	})
 
 	if err != nil {
-		currentMaster := s.masterClient.GetMaster(context.Background())
+		currentMaster := s.masterClient.GetMaster(ctx)
 		glog.Warningf("Failed to discover filers from master %s: %v", currentMaster, err)
 		// Return cached filers even if expired, better than nothing
+		s.filersRetryAt = time.Now().Add(masterRetryDelay)
 		return s.cachedFilers
 	}
 

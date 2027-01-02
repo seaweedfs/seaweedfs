@@ -470,7 +470,13 @@ func (t *Target) acceptLoop(ln net.Listener) {
 				return
 			default:
 				t.logger.Printf("nvme: accept: %v", err)
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return // CutConnections closed it
+				}
+				// Out of file descriptors or of memory, for example. The next call can
+				// succeed, and nobody would start this loop again.
+				time.Sleep(time.Second)
+				continue
 			}
 		}
 		if err := frontend.EndIfHostVanishes(conn); err != nil {

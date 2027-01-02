@@ -18,8 +18,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// The filer refuses an access key id that is in its config file, and the admin server learns why.
-func TestAccessKeyIdOfTheConfigFileIsRefused(t *testing.T) {
+// The filer refuses a user or an access key id that is in its config file, and the admin server
+// learns why.
+func TestUserAndAccessKeyIdOfTheConfigFileAreRefused(t *testing.T) {
 	ctx := context.Background()
 	const key = "iam-admin-itest-key"
 	filerManager, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
@@ -56,4 +57,8 @@ func TestAccessKeyIdOfTheConfigFileIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored.Credentials, 1)
 	assert.Equal(t, "ALICE", stored.Credentials[0].AccessKey)
+
+	assert.ErrorIs(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "admin"}), credential.ErrUserAlreadyExists)
+	_, err = filerManager.GetUser(ctx, "admin")
+	assert.ErrorIs(t, err, credential.ErrUserNotFound)
 }

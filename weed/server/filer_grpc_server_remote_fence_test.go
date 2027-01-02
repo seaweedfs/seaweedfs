@@ -36,7 +36,10 @@ type remoteCacheMaster struct {
 	grpcPort int
 }
 
-func (m *remoteCacheMaster) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.Ttl != "" {
+		return &master_pb.AssignResponse{Error: "a volume that expires, ttl " + req.Ttl}, nil
+	}
 	id := m.next.Add(1)
 	return &master_pb.AssignResponse{
 		Fid:      fmt.Sprintf("%d,%x%08x", id, id, 0xc0de),
@@ -119,6 +122,9 @@ func TestCacheRemoteObjectLogTsNsAcrossClockStep(t *testing.T) {
 	require.NotNil(t, resp.MetadataEvent, "cache commit logged no event")
 	require.Greater(t, resp.LogTsNs, floor, "fence below the log floor")
 	require.Less(t, resp.LogTsNs, resp.MetadataEvent.TsNs, "fence not below the commit's event")
+	// A copy of the object onto itself replaces what it got here only.
+	unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}
+	require.True(t, clauseSatisfied(unchanged, store.entries["/buckets/b/obj.bin"]), "the answer is not the stored entry")
 }
 
 // remoteStatClient reports every object as present on the remote.

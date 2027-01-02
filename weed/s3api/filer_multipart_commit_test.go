@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -13,11 +15,14 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -295,6 +300,57 @@ func TestCompleteMultipartUploadFailureKeepsManifests(t *testing.T) {
 	}
 }
 
+// bucketlessCompleteFiler loses the bucket, and the upload with it, as the
+// completion commits.
+type bucketlessCompleteFiler struct {
+	*assigningCompleteFiler
+	deleteBucket func()
+}
+
+func (f *bucketlessCompleteFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.deleteBucket()
+	return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func (f *bucketlessCompleteFiler) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.deleteBucket()
+	return &filer_pb.ObjectTransactionResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func TestCompleteMultipartUploadIntoDeletedBucketFreesManifests(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, versioning := range []string{"", s3_constants.VersioningSuspended, s3_constants.VersioningEnabled} {
+		t.Run(versioning, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			uploads := s3a.genUploadsFolder("b")
+			addr := startFakeFiler(t, &bucketlessCompleteFiler{&assigningCompleteFiler{f, &ambiguousPutFiler{volume: volume}}, func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				delete(f.entries, uploads)
+				delete(f.entries, uploads+"/u1")
+			}})
+			s3a.option.Filers = []pb.ServerAddress{addr}
+			s3a.filerClient = wdclient.NewFilerClient(s3a.option.Filers, s3a.option.GrpcDialOption, "")
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+			part := f.entries[uploads+"/u1"]["0001.part"]
+			part.Chunks = nil
+			for i := range filer.SmallChunkManifestBatch {
+				part.Chunks = append(part.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("3,%x01637037d6", i+1), Offset: int64(i), Size: 1})
+			}
+			part.Attributes.FileSize = filer.SmallChunkManifestBatch
+
+			if _, code := completeU1(s3a); code != s3err.ErrNoSuchBucket {
+				t.Errorf("code = %v, want NoSuchBucket", s3err.GetAPIError(code).Code)
+			}
+			if got := volume.deleted(); volume.uploads != 1 || len(got) != 1 {
+				t.Errorf("saved %d manifests and deleted %v, want the one manifest deleted", volume.uploads, got)
+			}
+		})
+	}
+}
+
 // A client that gives up waiting for a completion sends it again. The two run
 // side by side, and the first one commits the object and removes the upload
 // between the second one's look for the object and its look for the upload.
@@ -536,6 +592,71 @@ func TestCompleteMultipartUploadRejectsInvalidResends(t *testing.T) {
 		if len(f.deletedData) != 0 || f.entries[s3a.bucketDir("b")]["a.bin"] != nil {
 			t.Errorf("part 1 ETags %v: rejected completion changed the upload or published the object (deletedData=%v)", etags, f.deletedData)
 		}
+	}
+}
+
+// A part listed once for each of its stored attempts completes, however the ETags are quoted.
+func TestCompleteMultipartUploadAcceptsEveryStoredAttempt(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a := newCompleteTestServer(t, f)
+	input, _ := completionOfU1()
+	parts := &CompleteMultipartUpload{Parts: []CompletedPart{
+		{PartNumber: 1, ETag: `"0f343b0931126a20f133d67c2b018a3b"`},
+		{PartNumber: 1, ETag: ` "5eb63bbbe01eeed093cb22bb8f5acdc3" `},
+	}}
+	if _, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, parts); code != s3err.ErrNone {
+		t.Fatalf("code = %v, want success", s3err.GetAPIError(code).Code)
+	}
+}
+
+// Each stored attempt is checked once, and neither the number nor the length of the
+// listed ETags changes what is logged.
+func TestCompleteMultipartUploadChecksEachAttemptOnce(t *testing.T) {
+	const stored = 50
+	mismatches := stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompletedEtagMismatch)
+	logged := func(listed, etagLength int) int64 {
+		f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+		s3a := newCompleteTestServer(t, f)
+		for i := 2; i < stored; i++ {
+			f.put(s3a.genUploadsFolder("b")+"/u1", &filer_pb.Entry{
+				Name:       fmt.Sprintf("0001_%d.part", i),
+				Attributes: &filer_pb.FuseAttributes{},
+				Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("d41d8cd98f00b204e9800998ecf8427e")},
+			})
+		}
+		input, _ := completionOfU1()
+		parts := &CompleteMultipartUpload{}
+		for i := range listed {
+			parts.Parts = append(parts.Parts, CompletedPart{PartNumber: 1, ETag: fmt.Sprintf("%0*d", etagLength, i)})
+		}
+
+		output, err := os.Create(filepath.Join(t.TempDir(), "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer output.Close()
+		stderr := os.Stderr
+		os.Stderr = output
+		before := testutil.ToFloat64(mismatches)
+		_, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, parts)
+		glog.Flush()
+		os.Stderr = stderr
+
+		if code != s3err.ErrInvalidPartOrder {
+			t.Errorf("%d listed: code = %v, want InvalidPartOrder", listed, s3err.GetAPIError(code).Code)
+		}
+		if got := testutil.ToFloat64(mismatches) - before; got != stored {
+			t.Errorf("%d listed: counted %v mismatches, want one for each of %d stored attempts", listed, got, stored)
+		}
+		info, err := output.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	few, many := logged(2, 32), logged(300, 2000)
+	if few == 0 || many > few+16 {
+		t.Errorf("logged %d bytes for a long list and %d for a short one", many, few)
 	}
 }
 

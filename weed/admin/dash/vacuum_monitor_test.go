@@ -122,23 +122,17 @@ func TestSyncVacuumState(t *testing.T) {
 		}
 	})
 
-	// Same for the enable side: a master that still holds an old plugin disable
-	// and becomes leader would otherwise never vacuum again.
-	t.Run("enable is re-sent every tick while no worker is connected", func(t *testing.T) {
+	// Another admin server may have a vacuum worker: one that never had any must
+	// not take the vacuum back from it.
+	t.Run("enable is not sent without a worker that left", func(t *testing.T) {
 		tog := &fakeToggler{}
-		active := false
-		for i := 0; i < 3; i++ {
-			var failed bool
-			active, failed = syncVacuumState(false, active, tog, false)
-			if active || failed {
-				t.Fatalf("tick %d: expected inactive, no failure", i)
+		for range 3 {
+			if active, failed := syncVacuumState(false, false, tog, false); active || failed {
+				t.Fatal("expected inactive, no failure")
 			}
 		}
-		if tog.enableCalls != 3 {
-			t.Errorf("expected 3 enable calls, got %d", tog.enableCalls)
-		}
-		if tog.disableCalls != 0 {
-			t.Errorf("expected 0 disable calls, got %d", tog.disableCalls)
+		if tog.enableCalls != 0 || tog.disableCalls != 0 {
+			t.Errorf("expected no calls, got %d enable, %d disable", tog.enableCalls, tog.disableCalls)
 		}
 	})
 

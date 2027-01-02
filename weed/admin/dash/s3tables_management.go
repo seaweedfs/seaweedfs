@@ -205,7 +205,7 @@ func (s *AdminServer) observedRowCounts(bucketArn string, namespaceParts []strin
 	counts := make(map[string]string)
 	for _, table := range tables {
 		objectID := append(append([]string{bucketName}, namespaceParts...), table.Name)
-		if observed, ok := plugin.Observations().GetFormat(objectID, table.Format); ok {
+		if observed, ok := plugin.Observations().GetFormat(s.filerGroup, objectID, table.Format); ok {
 			if rows := observed.AttributeString("rows"); rows != "" {
 				counts[table.Name] = rows
 			}
@@ -417,7 +417,7 @@ func (s *AdminServer) applyWorkerObservation(details *IcebergTableDetailsData, b
 		return
 	}
 	objectID := append(append([]string{bucketName}, namespaceParts...), tableName)
-	observed, ok := plugin.Observations().GetFormat(objectID, details.Format)
+	observed, ok := plugin.Observations().GetFormat(s.filerGroup, objectID, details.Format)
 	if !ok {
 		return
 	}
@@ -856,12 +856,17 @@ func (s *AdminServer) DeleteS3TablesBucket(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusBadRequest, "Bucket ARN is required")
 		return
 	}
+	bucketName, err := s3tables.ParseBucketNameFromARN(bucketArn)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	req := &s3tables.DeleteTableBucketRequest{TableBucketARN: bucketArn}
 	if err := s.executeS3TablesOperation(r.Context(), "DeleteTableBucket", req, nil); err != nil {
 		writeS3TablesError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "Bucket deleted"})
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted")
 }
 
 func (s *AdminServer) ListS3TablesNamespacesAPI(w http.ResponseWriter, r *http.Request) {

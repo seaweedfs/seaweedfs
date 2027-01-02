@@ -5004,6 +5004,64 @@ mod tests {
         );
     }
 
+    /// A needle that cannot be read does not end the scrub: the shards of the
+    /// needles after it are looked at too, and each broken one is reported once.
+    #[test]
+    fn test_scrub_local_reports_every_broken_shard() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let block = ERASURE_CODING_SMALL_BLOCK_SIZE as i64;
+        let entries = vec![
+            (NeedleId(1), Offset::from_actual_offset(0), Size(100)),
+            (NeedleId(2), Offset::from_actual_offset(block), Size(100)),
+            (
+                NeedleId(3),
+                Offset::from_actual_offset(block + 136),
+                Size(100),
+            ),
+            // A size that no needle can have: no shard is to blame.
+            (NeedleId(4), Offset::from_actual_offset(0), Size(i32::MAX)),
+        ];
+        write_ecx_file(dir, "", VolumeId(1), &entries);
+        let base = crate::storage::volume::volume_file_name(dir, "", VolumeId(1));
+        let vif = crate::storage::volume::VifVolumeInfo {
+            dat_file_size: 14000,
+            ..Default::default()
+        };
+        std::fs::write(
+            format!("{}.vif", base),
+            serde_json::to_string_pretty(&vif).unwrap(),
+        )
+        .unwrap();
+
+        for shard_id in 0..2 {
+            let mut shard = EcVolumeShard::new(dir, "", VolumeId(1), shard_id);
+            shard.create().unwrap();
+            shard.write_all(&vec![0u8; block as usize]).unwrap();
+            shard.close();
+        }
+        let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
+        for shard_id in 0..2 {
+            vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), shard_id))
+                .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(format!("{}.ec{:02}", base, shard_id))
+                .unwrap()
+                .set_len(8)
+                .unwrap();
+        }
+
+        let (count, broken, errs) = vol.scrub_local();
+        assert_eq!(count, 4, "{:?}", errs);
+        let broken: Vec<u32> = broken.iter().map(|s| s.shard_id).collect();
+        assert_eq!(broken, vec![0, 1], "{:?}", errs);
+        let of = |text: &str| errs.iter().filter(|e| e.contains(text)).count();
+        assert_eq!(of("from local shard 0"), 1, "{:?}", errs);
+        assert_eq!(of("from local shard 1"), 1, "{:?}", errs);
+        assert_eq!(of("for needle 4 on volume 1, got"), 1, "{:?}", errs);
+    }
+
     /// Build one real encoded EC volume in `dir`, then hand back N runtimes over
     /// it, each holding the shard ids it was given. Models the reconciled
     /// split-disk mount without needing N directories.
@@ -6951,6 +7009,7 @@ impl EcLocalScrubPlan {
                 shards.get(sid as usize).and_then(|s| s.as_ref()).is_none()
             });
             let mut read: i64 = 0;
+            let mut intact = true; // the shards that this needle was read from
             // `want <= 0` means the row is malformed. Go pays nothing for it:
             // it appends to a nil slice and has no capacity hint here. Rust's
             // per-needle buffer does, and `Vec::with_capacity(negative as usize)`
@@ -6981,15 +7040,18 @@ impl EcLocalScrubPlan {
                 local_shard_ids.push(sid);
 
                 if soffset + ssize > shard.file_size {
-                    broken_shards.insert(sid);
-                    errs.push(format!(
-                        "local shard {} for needle {} is too short ({}), cannot read chunk {}/{}",
-                        sid,
-                        id.0,
-                        shard.file_size,
-                        i + 1,
-                        locations.len()
-                    ));
+                    intact = false;
+                    // Each broken shard is reported once.
+                    if broken_shards.insert(sid) {
+                        errs.push(format!(
+                            "local shard {} for needle {} is too short ({}), cannot read chunk {}/{}",
+                            sid,
+                            id.0,
+                            shard.file_size,
+                            i + 1,
+                            locations.len()
+                        ));
+                    }
                     continue;
                 }
 
@@ -7000,29 +7062,33 @@ impl EcLocalScrubPlan {
                 }
                 match got {
                     Err(e) => {
-                        broken_shards.insert(sid);
-                        errs.push(format!(
-                            "failed to read chunk {}/{} for needle {} from local shard {} at offset {}: {}",
-                            i + 1,
-                            locations.len(),
-                            id.0,
-                            sid,
-                            soffset,
-                            e
-                        ));
+                        intact = false;
+                        if broken_shards.insert(sid) {
+                            errs.push(format!(
+                                "failed to read chunk {}/{} for needle {} from local shard {} at offset {}: {}",
+                                i + 1,
+                                locations.len(),
+                                id.0,
+                                sid,
+                                soffset,
+                                e
+                            ));
+                        }
                         continue;
                     }
                     Ok(got) if got as i64 != ssize => {
-                        broken_shards.insert(sid);
-                        errs.push(format!(
-                            "expected {} bytes for chunk {}/{} for needle {} from local shard {}, got {}",
-                            ssize,
-                            i + 1,
-                            locations.len(),
-                            id.0,
-                            sid,
-                            got
-                        ));
+                        intact = false;
+                        if broken_shards.insert(sid) {
+                            errs.push(format!(
+                                "expected {} bytes for chunk {}/{} for needle {} from local shard {}, got {}",
+                                ssize,
+                                i + 1,
+                                locations.len(),
+                                id.0,
+                                sid,
+                                got
+                            ));
+                        }
                         continue;
                     }
                     Ok(_) => {}
@@ -7037,11 +7103,13 @@ impl EcLocalScrubPlan {
             local_shard_ids.sort_unstable();
 
             if read != want {
-                // Like Go, returning from the walk callback aborts the scan.
-                return Err(io::Error::other(format!(
-                    "expected {} bytes for needle {} on volume {}, got {}",
-                    want, id.0, volume_id.0, read
-                )));
+                if intact {
+                    errs.push(format!(
+                        "expected {} bytes for needle {} on volume {}, got {}",
+                        want, id.0, volume_id.0, read
+                    ));
+                }
+                return Ok(()); // the needles after it can be in other shards
             }
 
             // Only a fully-local needle can be reassembled and CRC-checked.

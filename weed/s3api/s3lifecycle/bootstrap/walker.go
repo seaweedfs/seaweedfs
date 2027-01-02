@@ -9,6 +9,7 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type Entry struct {
 	Path           string
 	DestKey        string
 	ModTime        time.Time
+	CreateTime     time.Time // not set for versions and unfinished uploads
 	Size           int64
 	IsDirectory    bool
 	IsLatest       bool
@@ -63,8 +65,13 @@ type Entry struct {
 // an entry an earlier walk finished.
 type ListFunc func(ctx context.Context, bucket, start string, cb func(*Entry) error) error
 
-// Dispatcher executes one (action, entry) verdict. An error halts the walk;
-// the caller decides whether to retry from the recorded last_scanned_path.
+// ErrUnresolved is a Dispatcher's error for an entry that could not be removed
+// now. It says nothing about the other entries, so the walk goes on.
+var ErrUnresolved = errors.New("not removed")
+
+// Dispatcher executes one (action, entry) verdict. An error other than
+// ErrUnresolved halts the walk; the caller decides whether to retry from the
+// recorded last_scanned_path.
 type Dispatcher interface {
 	Delete(ctx context.Context, action *engine.CompiledAction, entry *Entry) error
 }
@@ -183,7 +190,10 @@ func walkEntry(ctx context.Context, snap *engine.Snapshot, bucket string, entry 
 		if res.Action == s3lifecycle.ActionExpireDeleteMarker {
 			action = action.WithKind(s3lifecycle.ActionKindExpiredDeleteMarker)
 		}
-		if err := dispatch.Delete(ctx, action, entry); err != nil {
+		if err := dispatch.Delete(ctx, action, entry); errors.Is(err, ErrUnresolved) {
+			glog.V(1).Infof("lifecycle bootstrap: %v", err)
+			continue
+		} else if err != nil {
 			glog.Warningf("lifecycle bootstrap: dispatch %s/%s kind=%s: %v",
 				bucket, entry.Path, action.Key.ActionKind, err)
 			return err

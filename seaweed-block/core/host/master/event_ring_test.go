@@ -87,6 +87,51 @@ func TestMasterTimeline_RecordsPromotionCandidateEvaluation(t *testing.T) {
 	}
 }
 
+// The timeline holds the last 1024 events of all volumes. What a tick of the
+// product loop finds again is not recorded again: that a placement is
+// verified, what the gate thinks of the candidates, and that none is ready.
+func TestMasterTimeline_ATickThatFindsNothingNewRecordsNothing(t *testing.T) {
+	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{
+		ExpectedSlotsPerVolume: 3,
+	})
+	defer closeTestMaster(t, h)
+	seedObservationSnapshotVolume(t, h)
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
+	ingestObservationSnapshotRF3(t, h, true, true, true)
+	if _, err := h.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	waitAuthorityPublished(t, h, "pvc-a")
+	establishVolume(t, h, "pvc-a")
+	recordedIn := func(ticks int, candidatesReady bool) int {
+		t.Helper()
+		h.SetPromotionEvidenceProvider(staticPromotionProbe{result: PromotionProbeResult{AckProfile: "sync-quorum", SyncAckKnown: true, CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: "r1", Ready: true},
+			Candidates: []PromotionCandidateEvidence{{ReplicaID: "r2", Ready: candidatesReady, DurableLSN: 1}, {ReplicaID: "r3", Ready: candidatesReady, DurableLSN: 1}}}})
+		before := len(h.events.list(""))
+		for range ticks {
+			h.loopSkip.valid = false // a pass over all placements
+			if _, err := h.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return len(h.events.list("")) - before
+	}
+	if n := recordedIn(1, true); n != 2 {
+		t.Fatalf("a tick that probes two ready candidates records %d events; want 2", n)
+	}
+	if n := recordedIn(10, true); n != 0 {
+		t.Fatalf("10 ticks that find the same record %d events; want 0", n)
+	}
+	if n := recordedIn(10, false); n != 3 {
+		t.Fatalf("10 ticks without a ready candidate record %d events; want 3, one for each and one for the volume", n)
+	}
+	h.gateSaysNew("pvc-gone", "a volume that was deleted")
+	recordedIn(1, false)
+	if _, kept := h.gateSaid["pvc-a"]; len(h.gateSaid) != 1 || !kept {
+		t.Fatalf("the gate remembers what it said of %d volumes; want only pvc-a", len(h.gateSaid))
+	}
+}
+
 func TestMasterTimeline_RecordsAuthorityPublishedAfterMint(t *testing.T) {
 	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{
 		ExpectedSlotsPerVolume: 3,

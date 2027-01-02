@@ -16,7 +16,7 @@ func TestLoginLimiter(t *testing.T) {
 	now := time.Now()
 
 	var l loginLimiter
-	key := loginAttemptKey(r, "admin")
+	key := loginAttemptKey(r, "", "admin")
 	var allowed atomic.Int32
 	var wg sync.WaitGroup
 	for range 5 * loginAttemptLimit {
@@ -32,10 +32,10 @@ func TestLoginLimiter(t *testing.T) {
 	}
 
 	r.RemoteAddr = "10.0.0.1:2000"
-	if loginAttemptKey(r, "admin") != key {
+	if loginAttemptKey(r, "", "admin") != key {
 		t.Error("another port of the same client is counted separately")
 	}
-	if l.take(loginAttemptKey(r, "app-a"), now) == nil || l.take(loginAttemptKey(other, "admin"), now) == nil {
+	if l.take(loginAttemptKey(r, "", "app-a"), now) == nil || l.take(loginAttemptKey(other, "", "admin"), now) == nil {
 		t.Error("another username or client is refused too")
 	}
 	taken := l.attempts[key]

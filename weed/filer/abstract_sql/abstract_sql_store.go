@@ -68,6 +68,7 @@ type AbstractSqlStore struct {
 	// ScanDB, when set, is the pool snapshot scans run on (SQLite's main pool
 	// is a single connection that a long scan must not hold).
 	ScanDB             *sql.DB
+	scanSlots          chan struct{} // of the scans on DB, nil for no limit
 	SupportBucketTable bool
 	SkipDDL            bool
 	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
@@ -314,6 +315,8 @@ func (store *AbstractSqlStore) UseConnectionPools(db *sql.DB, openKv func() (*sq
 	if kvOpen == 0 {
 		return nil
 	}
+	// A scan keeps its connection for as long as its client reads.
+	store.scanSlots = make(chan struct{}, max(mainOpen/2, 1))
 
 	kvDB, err := openKv()
 	if err != nil {
@@ -564,6 +567,9 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 		return nil, filer_pb.ErrNotFound
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return nil, filer_pb.ErrNotFound
+		}
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
 
@@ -598,6 +604,9 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
@@ -636,6 +645,9 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
@@ -693,6 +705,9 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		return lastFileName, nil // as in DeleteFolderChildren
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return lastFileName, nil
+		}
 		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
@@ -805,7 +820,8 @@ func (store *AbstractSqlStore) Shutdown() {
 var ErrRowOfAnotherDirectory = errors.New("the row key belongs to another directory")
 
 // ErrInvalidBucketName refuses a path below a folder of /buckets whose name
-// cannot be a bucket: there is no table for it, so nothing is stored there.
+// cannot be a bucket: there is no table for it, so nothing is stored there. Reads
+// find nothing and deletes have nothing to do, so the folder itself can be deleted.
 var ErrInvalidBucketName = errors.New("invalid bucket name")
 
 func isValidBucket(bucket string) bool {

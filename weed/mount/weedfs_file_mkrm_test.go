@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -508,6 +509,10 @@ func TestAccessChecksPermissions(t *testing.T) {
 
 	if got := hasAccess(0, 0, 123, 456, 0o755, fuse.R_OK|fuse.X_OK); !got {
 		t.Fatal("root should get execute access when at least one execute bit is set")
+	}
+
+	if got := hasAccess(0, 0, 123, 456, uint32(os.ModeDir)|0o600, fuse.W_OK|fuse.X_OK); !got {
+		t.Fatal("root should get into a directory when no execute bit is set")
 	}
 }
 
