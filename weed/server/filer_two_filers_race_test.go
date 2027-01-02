@@ -884,6 +884,7 @@ func TestUpdateOfAFileThatAnotherFilerRenamesLeavesOneName(t *testing.T) {
 // before the store wrapper reads x again or stores its inode row.
 type renamedBeforeReadStore struct {
 	renamedMeanwhileStore
+	afterRead bool // rename it right after that read
 }
 
 func (s *renamedBeforeReadStore) renameFirst(ctx context.Context) {
@@ -894,8 +895,12 @@ func (s *renamedBeforeReadStore) renameFirst(ctx context.Context) {
 }
 
 func (s *renamedBeforeReadStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if !s.afterRead {
+		s.renameFirst(ctx)
+	}
+	entry, err := s.FilerStore.FindEntry(ctx, p)
 	s.renameFirst(ctx)
-	return s.FilerStore.FindEntry(ctx, p)
+	return entry, err
 }
 
 func (s *renamedBeforeReadStore) KvPut(ctx context.Context, key, value []byte) error {
@@ -904,9 +909,10 @@ func (s *renamedBeforeReadStore) KvPut(ctx context.Context, key, value []byte) e
 }
 
 func TestUpdateOfAnIndexedFileThatAnotherFilerRenamesKeepsItsInode(t *testing.T) {
-	for _, isDirectory := range []bool{false, true} {
-		t.Run(fmt.Sprintf("directory=%v", isDirectory), func(t *testing.T) {
-			store := &renamedBeforeReadStore{renamedMeanwhileStore{FilerStore: newMapStore(t)}}
+	for i := range 4 {
+		isDirectory, afterRead := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("directory=%v,afterRead=%v", isDirectory, afterRead), func(t *testing.T) {
+			store := &renamedBeforeReadStore{renamedMeanwhileStore{FilerStore: newMapStore(t)}, afterRead}
 			h := newRacingFilers(t, store)
 			r := h.newRound(&filerRace{name: "indexed"})
 			ctx := context.Background()

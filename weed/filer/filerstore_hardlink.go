@@ -162,7 +162,7 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 			return err
 		}
 		if old == nil && IsUpdateOnly(txCtx) {
-			if err = fsw.checkStillThere(findCtx, entry); err != nil {
+			if old, err = fsw.findUpdated(findCtx, entry); err != nil {
 				return err
 			}
 		}
@@ -183,17 +183,17 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 	return nil
 }
 
-// checkStillThere returns ErrNotFound if entry, of which an update found no stored
-// one, is gone: its inode row can lead to the new name by now and has to stay.
-func (fsw *FilerStoreWrapper) checkStillThere(ctx context.Context, entry *Entry) error {
+// findUpdated returns what the store has for entry, of which an update found nothing
+// stored. One that is gone fails with ErrNotFound: its inode row can lead to the new
+// name by now and has to stay.
+func (fsw *FilerStoreWrapper) findUpdated(ctx context.Context, entry *Entry) (*Entry, error) {
 	if !entry.IsDirectory() {
-		return filer_pb.ErrNotFound
+		return nil, filer_pb.ErrNotFound
 	}
 	if !entry.Indexed {
-		return nil
+		return nil, nil
 	}
-	_, err := fsw.getActualStore(entry.FullPath).FindEntry(ctx, entry.FullPath) // an update does not read a directory
-	return err
+	return fsw.getActualStore(entry.FullPath).FindEntry(ctx, entry.FullPath) // an update does not read a directory
 }
 
 // saveHardLink saves the shared record of entry, whose name joins the file's
