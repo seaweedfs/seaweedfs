@@ -6,10 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -306,5 +308,16 @@ func TestRun_ServerSideCancelFailsThePass(t *testing.T) {
 		require.Error(t, err, "a peer-canceled stream truncates the pass and must not report success")
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after the subscription was canceled")
+	}
+}
+
+func TestSaveCursor_GaugesAreKeptPerFilerGroup(t *testing.T) {
+	for i, group := range []string{"east", "west"} {
+		cfg := Config{FilerGroup: group, Persister: newMemPersister()}
+		require.NoError(t, saveCursorAndPublish(context.Background(), cfg, 3, Cursor{TsNs: int64(10 + i), LastWalkedNs: int64(20 + i)}))
+	}
+	for i, group := range []string{"east", "west"} {
+		assert.Equal(t, float64(10+i), testutil.ToFloat64(stats.S3LifecycleCursorMinTsNs.WithLabelValues(group, "3")))
+		assert.Equal(t, float64(20+i), testutil.ToFloat64(stats.S3LifecycleDailyRunLastWalkedNs.WithLabelValues(group, "3")))
 	}
 }

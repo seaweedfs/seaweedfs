@@ -351,7 +351,7 @@ func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.Exe
 		}
 	}
 	persister := &dailyrun.FilerCursorPersister{Store: dispatcher.NewFilerStoreClient(filerClient)}
-	report := &runReport{bucketsTotal: len(buckets) + len(parseErrors), invalidPolicies: parseErrors}
+	report := &runReport{filerGroup: request.GetClusterContext().GetFilerGroup(), bucketsTotal: len(buckets) + len(parseErrors), invalidPolicies: parseErrors}
 	loadLastFullPass(ctx, persister, report)
 
 	runStats := &dailyrun.RunStats{}
@@ -374,6 +374,7 @@ func (h *Handler) executeDailyReplay(ctx context.Context, request *plugin_pb.Exe
 	report.err = dailyrun.Run(ctx, dailyrun.Config{
 		Shards:          shards,
 		BucketsPath:     bucketsPath,
+		FilerGroup:      report.filerGroup,
 		Engine:          eng,
 		FilerClient:     filerClient,
 		Client:          client,
@@ -405,9 +406,10 @@ func loadLastFullPass(ctx context.Context, persister *dailyrun.FilerCursorPersis
 		glog.Warningf("daily_replay: %v", err)
 		return
 	}
+	gauge := stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.WithLabelValues(report.filerGroup) // 0 if there is none
 	if found {
 		report.lastFullPass = fp.CompletedAt
-		publishFullPass(fp)
+		gauge.Set(float64(fp.CompletedAt.UnixNano()) / 1e9)
 	}
 }
 
@@ -426,11 +428,7 @@ func recordFullPass(ctx context.Context, persister *dailyrun.FilerCursorPersiste
 		return
 	}
 	report.lastFullPass = fp.CompletedAt
-	publishFullPass(fp)
-}
-
-func publishFullPass(fp dailyrun.FullPass) {
-	stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.Set(float64(fp.CompletedAt.UnixNano()) / 1e9)
+	stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.WithLabelValues(report.filerGroup).Set(float64(fp.CompletedAt.UnixNano()) / 1e9)
 }
 
 // buildLimiterFromClusterContext parses the per-worker share the admin

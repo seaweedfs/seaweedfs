@@ -624,7 +624,7 @@ func TestRecordFullPass_OnlyACompletePassAdvances(t *testing.T) {
 		assert.Equal(t, startedAt.UTC(), got.StartedAt)
 		assert.Equal(t, got.CompletedAt, report.lastFullPass)
 		assert.InDelta(t, float64(got.CompletedAt.UnixNano())/1e9,
-			testutil.ToFloat64(stats.S3LifecycleDailyRunLastFullPassTimestampSeconds), 1e-3)
+			testutil.ToFloat64(stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.WithLabelValues("")), 1e-3)
 	})
 }
 
@@ -691,6 +691,22 @@ func TestRecordFullPass_FailedSaveKeepsThePreviousTimestamp(t *testing.T) {
 	recordFullPass(context.Background(), persister, report, time.Now())
 
 	assert.Equal(t, previous.CompletedAt, report.lastFullPass, "an unsaved pass must not replace the saved timestamp")
-	assert.InDelta(t, float64(previous.CompletedAt.Unix()), testutil.ToFloat64(stats.S3LifecycleDailyRunLastFullPassTimestampSeconds), 1e-3)
+	assert.InDelta(t, float64(previous.CompletedAt.Unix()), testutil.ToFloat64(stats.S3LifecycleDailyRunLastFullPassTimestampSeconds.WithLabelValues("")), 1e-3)
 	assert.Contains(t, report.outputValues()["full_pass_save_error"].GetStringValue(), "filer unavailable")
+}
+
+func TestLastFullPass_IsKeptPerFilerGroup(t *testing.T) {
+	gauge := stats.S3LifecycleDailyRunLastFullPassTimestampSeconds
+	completedAt := time.Unix(1_700_000_600, 0).UTC()
+	for _, group := range []string{"east", "west", "new"} {
+		persister := &dailyrun.FilerCursorPersister{Store: &memFilerStore{files: map[string][]byte{}}}
+		if group != "new" {
+			require.NoError(t, persister.SaveFullPass(context.Background(), dailyrun.FullPass{CompletedAt: completedAt}))
+		}
+		loadLastFullPass(context.Background(), persister, &runReport{filerGroup: group})
+		completedAt = completedAt.Add(time.Hour)
+	}
+	assert.Equal(t, 1_700_000_600.0, testutil.ToFloat64(gauge.WithLabelValues("east")))
+	assert.Equal(t, 1_700_004_200.0, testutil.ToFloat64(gauge.WithLabelValues("west")))
+	assert.Zero(t, testutil.ToFloat64(gauge.WithLabelValues("new")), "no pass is known yet")
 }

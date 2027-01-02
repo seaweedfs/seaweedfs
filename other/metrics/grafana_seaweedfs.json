@@ -11359,7 +11359,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "title": "Lifecycle Cursor Lag",
-          "description": "now - min cursor timestamp",
+          "description": "now - min cursor timestamp, in the filer group that is furthest behind",
           "type": "timeseries",
           "id": 172,
           "gridPos": {
@@ -11441,7 +11441,7 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "time() - max by (shard) (SeaweedFS_s3_lifecycle_cursor_min_ts_ns{cluster=~\"$cluster\"} > 0) / 1e9",
+              "expr": "time() - min by (shard) (max by (filer_group, shard) (SeaweedFS_s3_lifecycle_cursor_min_ts_ns{cluster=~\"$cluster\"} > 0)) / 1e9",
               "range": true,
               "refId": "A",
               "legendFormat": "shard {{shard}}"
@@ -11754,7 +11754,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "title": "Time Since Last Daily Walk",
-          "description": "0/never excluded; lower is fresher",
+          "description": "In the filer group that waits longest; 0/never excluded; lower is fresher",
           "type": "timeseries",
           "id": 176,
           "gridPos": {
@@ -11836,7 +11836,7 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "time() - max by (shard) (SeaweedFS_s3_lifecycle_daily_run_last_walked_ns{cluster=~\"$cluster\"} > 0) / 1e9",
+              "expr": "time() - min by (shard) (max by (filer_group, shard) (SeaweedFS_s3_lifecycle_daily_run_last_walked_ns{cluster=~\"$cluster\"} > 0)) / 1e9",
               "range": true,
               "refId": "A",
               "legendFormat": "shard {{shard}}"
@@ -11850,7 +11850,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "title": "Time Since Last Full Lifecycle Pass",
-          "description": "Time since a pass covered every shard and lifecycle policy without an error; never excluded",
+          "description": "Time since a pass covered every shard and lifecycle policy without an error, for the 10 filer groups that wait longest; never excluded",
           "type": "timeseries",
           "id": 261,
           "gridPos": {
@@ -11932,10 +11932,10 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "time() - max(SeaweedFS_s3_lifecycle_daily_run_last_full_pass_timestamp_seconds{cluster=~\"$cluster\"} > 0)",
+              "expr": "topk(10, time() - max by (filer_group) (SeaweedFS_s3_lifecycle_daily_run_last_full_pass_timestamp_seconds{cluster=~\"$cluster\"} > 0))",
               "range": true,
               "refId": "A",
-              "legendFormat": "last full pass"
+              "legendFormat": "last full pass {{filer_group}}"
             }
           ],
           "pluginVersion": "10.3.1"
