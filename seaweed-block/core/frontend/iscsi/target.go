@@ -79,6 +79,11 @@ type TargetConfig struct {
 	// sessionEndWait; tests set less.
 	SessionEndWait time.Duration
 
+	// OneHost lets in one host at a time: a Normal login of another
+	// initiator name is refused, and tries again, while a session is
+	// there.
+	OneHost bool
+
 	// Logger. Nil → log.Default wrapped for the session layer.
 	Logger *log.Logger
 }
@@ -125,7 +130,7 @@ func NewTarget(cfg TargetConfig) *Target {
 		cfg:    cfg,
 		logger: stdlogAdapter{l: lg},
 		closed: make(chan struct{}),
-		ports:  initiatorPorts{wait: cfg.SessionEndWait},
+		ports:  initiatorPorts{oneHost: cfg.OneHost, wait: cfg.SessionEndWait},
 	}
 }
 

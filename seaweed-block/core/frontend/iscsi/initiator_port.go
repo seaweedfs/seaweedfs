@@ -27,7 +27,12 @@ type initiatorPort struct {
 // This holds for an initiator that logs in again with the same ISID, as Linux
 // does. libiscsi takes a new ISID for each login: its old session ends when its
 // own connection does, and this does not cover it.
+//
+// With oneHost, the sessions are all of one initiator name: another host is refused
+// while there is one, and two hosts never write to the volume at the same time.
 type initiatorPorts struct {
+	oneHost bool
+
 	wait  time.Duration // how long a login waits for the earlier session
 	mu    sync.Mutex
 	ports map[initiatorPort]*portState
@@ -45,13 +50,22 @@ type portSession struct {
 
 // take is called by the login of a session, and end ends that session. It ends the
 // session that has the port and waits until that has no command left. It returns
-// false when the login is to be refused: the wait is over, or the next login of
-// the port has taken the place of this one. The earlier session keeps the port
-// until its last command has ended. leave is to be called after the last command.
-func (p *initiatorPorts) take(port initiatorPort, end func()) (leave func(), ok bool) {
+// false when the login is to be refused: another host has the volume, and holder
+// is its name; the wait is over; or the next login of the port has taken the place
+// of this one. The earlier session keeps the port until its last command has
+// ended. leave is to be called after the last command.
+func (p *initiatorPorts) take(port initiatorPort, end func()) (leave func(), holder string, ok bool) {
 	s := &portSession{end: end, turn: make(chan bool, 1)}
 	leave = func() { p.leave(port) }
 	p.mu.Lock()
+	if p.oneHost {
+		for other := range p.ports {
+			if other.name != port.name {
+				p.mu.Unlock()
+				return nil, other.name, false
+			}
+		}
+	}
 	state := p.ports[port]
 	if state == nil {
 		if p.ports == nil {
@@ -59,7 +73,7 @@ func (p *initiatorPorts) take(port initiatorPort, end func()) (leave func(), ok 
 		}
 		p.ports[port] = &portState{has: s}
 		p.mu.Unlock()
-		return leave, true
+		return leave, "", true
 	}
 	if state.next != nil {
 		state.next.turn <- false
@@ -85,9 +99,9 @@ func (p *initiatorPorts) take(port initiatorPort, end func()) (leave func(), ok 
 		}
 	}
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
-	return leave, true
+	return leave, "", true
 }
 
 // leave gives the port to the login that waits for it, if there is one.

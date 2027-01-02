@@ -139,7 +139,7 @@ func settingsChunkTLS(e map[string]string) link.TLSFiles {
 
 var blockvolumeBoolFlags = map[string]bool{
 	"allow-external-iscsi-bind": true, "allow-external-nvme-bind": true, "allow-external-status-bind": true,
-	"attach-rights": true, "nvme-login": true, "restart-note": true,
+	"attach-rights": true, "nvme-login": true, "restart-note": true, "iscsi-one-host": true,
 	"chunk-control-endpoint": true, "chunk-detach-plain-supported": true, "chunk-detach-precopy": true,
 	"chunk-maintenance-gc": true, "durable-wal-multiblock-records": true, "durable-wal-recovery-test-disable-flusher": true, "space-back": true,
 	"runtime-rebuild-endpoint": true, "status-recovery": true, "t0-print-ready": true, "t1-readiness": true,

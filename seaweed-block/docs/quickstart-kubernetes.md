@@ -48,7 +48,9 @@ Run from a Linux host with access to your Kubernetes cluster:
 - `kubectl` configured for the target cluster.
 - `helm` installed.
 - `sudo` access for iSCSI checks and cleanup.
-- `iscsiadm` available on nodes that will stage volumes.
+- `iscsiadm` available on nodes that will stage volumes, and on each of them an initiator name of its own
+  (`/etc/iscsi/initiatorname.iscsi`; nodes made from one image can have the same name): a volume tells
+  [nodes apart](operations-v1.md#one-node-at-a-time) by it.
 - the `sw-block` CLI and a checkout of the release tag (Step 0).
 
 **Disk for volume data.** Each volume keeps its WAL and local data on its node,

@@ -97,6 +97,7 @@ type flags struct {
 	iscsiPortalAddr        string
 	iscsiDataOutTTL        time.Duration
 	iscsiLUN               uint
+	iscsiOneHost           bool
 	iscsiCHAPUser          string
 	iscsiCHAPSecret        string
 	allowExternalISCSIBind bool
@@ -302,6 +303,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.iscsiPortalAddr, "iscsi-portal-addr", "", "iSCSI TargetAddress advertised in SendTargets responses (e.g. 203.0.113.10:3260,1). Defaults to the bound listen address. Does not change the loopback-only bind policy")
 	fs.DurationVar(&f.iscsiDataOutTTL, "iscsi-dataout-timeout", 0, "iSCSI R2T/Data-Out wait timeout. 0 uses the target default. Bounds how long a session waits for solicited Data-Out from an initiator")
 	fs.UintVar(&f.iscsiLUN, "iscsi-lun", 0, "iSCSI LUN id (default 0)")
+	fs.BoolVar(&f.iscsiOneHost, "iscsi-one-host", false, "with --iscsi-listen: one host (initiator name) at a time. Another host is refused, and tries again, until the sessions of the first have ended. Not for a volume that two hosts use at once, such as the disk of a virtual machine that is migrated live")
 	fs.StringVar(&f.iscsiCHAPUser, "iscsi-chap-username", "", "iSCSI target-side CHAP username. Requires --iscsi-chap-secret and --iscsi-listen")
 	fs.StringVar(&f.iscsiCHAPSecret, "iscsi-chap-secret", "", "iSCSI target-side CHAP secret. Requires --iscsi-chap-username and --iscsi-listen")
 	fs.BoolVar(&f.allowExternalISCSIBind, "allow-external-iscsi-bind", false, "allow iSCSI to bind a non-loopback address; requires CHAP and is intended for explicit Kubernetes node-loss gates")
@@ -561,6 +563,8 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		return f, fmt.Errorf("--iscsi-portal-addr requires --iscsi-listen")
 	} else if f.iscsiDataOutTTL != 0 {
 		return f, fmt.Errorf("--iscsi-dataout-timeout requires --iscsi-listen")
+	} else if f.iscsiOneHost {
+		return f, fmt.Errorf("--iscsi-one-host requires --iscsi-listen")
 	} else if f.iscsiCHAPUser != "" || f.iscsiCHAPSecret != "" {
 		return f, fmt.Errorf("--iscsi-chap-username/--iscsi-chap-secret require --iscsi-listen")
 	}
@@ -1545,6 +1549,7 @@ func runVolume(f flags, exits *processExit) int {
 				ProbeProvider:  probeProvider,
 				Negotiation:    negotiation,
 				DataOutTimeout: f.iscsiDataOutTTL,
+				OneHost:        f.iscsiOneHost,
 				Handler: iscsi.HandlerConfig{
 					BlockSize:  frontendBlockSize,
 					VolumeSize: frontendVolumeSize,

@@ -459,7 +459,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
 | `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
-| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags; SeaweedFS gRPC TLS: `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) |
+| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (`--iscsi-one-host`; Kubernetes gate and source-gated flags; SeaweedFS gRPC TLS: `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.
