@@ -17,7 +17,7 @@ type KeyedTimestamp struct {
 	TsNs int64 // Timestamp in nanoseconds for acknowledgment
 }
 
-func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssignment, stopCh chan struct{}, onDataMessageFn OnDataMessageFn) error {
+func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssignment, stopCh chan struct{}, onDataMessageFn func(m *mq_pb.SubscribeMessageResponse_Data, ack func())) error {
 	// connect to the partition broker
 	return pb.WithBrokerGrpcClient(true, assigned.LeaderBroker, sub.SubscriberConfig.GrpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 
@@ -62,9 +62,25 @@ func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssig
 			defer sub.OnCompletionFunc()
 		}
 
+		// the messages of this partition are acked to its broker only
+		acks := make(chan KeyedTimestamp)
+		acksDone := make(chan struct{})
+		sendAck := func(ack KeyedTimestamp) {
+			subscribeClient.SendMsg(&mq_pb.SubscribeMessageRequest{
+				Message: &mq_pb.SubscribeMessageRequest_Ack{
+					Ack: &mq_pb.SubscribeMessageRequest_AckMessage{
+						Key:  ack.Key,
+						TsNs: ack.TsNs,
+					},
+				},
+			})
+		}
 		go func() {
+			defer close(acksDone)
 			for {
 				select {
+				case <-subscribeClient.Context().Done():
+					return
 				case <-sub.ctx.Done():
 					subscribeClient.CloseSend()
 					return
@@ -76,14 +92,9 @@ func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssig
 						subscribeClient.CloseSend()
 						return
 					}
-					subscribeClient.SendMsg(&mq_pb.SubscribeMessageRequest{
-						Message: &mq_pb.SubscribeMessageRequest_Ack{
-							Ack: &mq_pb.SubscribeMessageRequest_AckMessage{
-								Key:  ack.Key,
-								TsNs: ack.TsNs,
-							},
-						},
-					})
+					sendAck(ack)
+				case ack := <-acks:
+					sendAck(ack)
 				}
 			}
 		}()
@@ -120,7 +131,12 @@ func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssig
 					// fmt.Printf("empty key %+v, type %v\n", m, reflect.TypeOf(m))
 					continue
 				}
-				onDataMessageFn(m)
+				onDataMessageFn(m, func() {
+					select {
+					case acks <- KeyedTimestamp{Key: m.Data.Key, TsNs: m.Data.TsNs}:
+					case <-acksDone:
+					}
+				})
 			case *mq_pb.SubscribeMessageResponse_Ctrl:
 				// glog.V(0).Infof("subscriber %s/%s/%s received control %+v", sub.ContentConfig.Namespace, sub.ContentConfig.Topic, sub.SubscriberConfig.ConsumerGroup, m.Ctrl)
 				if m.Ctrl.IsEndOfStream || m.Ctrl.IsEndOfTopic {
