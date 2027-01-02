@@ -453,6 +453,7 @@ func (fs *FilerServer) findEntryLockingLink(ctx context.Context, intention strin
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
+	req.NewDirectory = cleanFolder(filepath.ToSlash(req.NewDirectory))
 
 	if req.LockName != "" || req.LockToken != "" {
 		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
@@ -511,6 +512,10 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	defer unlockRename()
 
+	if err := fs.filer.CheckExistingBucket(fs.withCallersBucket(ctx), newParent.Child(req.NewName), true); err != nil {
+		return nil, err
+	}
+
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
@@ -564,13 +569,18 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
 				return false, err
 			}
-			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+			if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 				return false, errWriteOnce
 			} else if err != nil {
 				return false, err
 			}
 			// what is at the target is replaced: a file, or an empty directory
 			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
+			}
+		} else if newParent.Child(req.NewName) != oldParent.Child(req.OldName) && len(req.Signatures) == 0 {
+			// Only filer.sync and its like sign this call, and a replica follows its source.
+			if err := writeOnceStatus(fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptReadOnly)); err != nil {
 				return false, err
 			}
 		}
@@ -595,6 +605,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) (err error) {
 
 	glog.V(1).Infof("StreamRenameEntry %v", req)
+	req.NewDirectory = cleanFolder(filepath.ToSlash(req.NewDirectory))
 
 	if req.LockName != "" || req.LockToken != "" {
 		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
@@ -708,7 +719,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		// For every caller: mounts rename with this, and they keep write-once files.
-		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName), keptWriteOnce); errors.Is(err, ErrWormEnforced) {
 			return false, status.Errorf(codes.PermissionDenied, "%s: %v", newParent.Child(req.NewName), err)
 		} else if err != nil {
 			return true, err

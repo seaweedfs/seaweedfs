@@ -242,25 +242,35 @@ func TestScopedPosixLockHolderUnlocksReleasesAndRenewsItsOwnLocks(t *testing.T) 
 
 func TestScopedPosixLockLeaseEndsAtTokenExpiryPlusLeeway(t *testing.T) {
 	const leeway = 2 * time.Second
-	h := newPosixOwnershipHarness(t, leeway)
-	exp := time.Now().Add(time.Hour).Truncate(time.Second)
-	h.start = exp.Add(-5 * time.Second)
-	h.at(0)
-	holder := h.client(signedScopeClaims(t, scopeTestKey, security.SeaweedFilerClaims{
-		AllowedPrefixes:  []string{"/locks"},
-		RegisteredClaims: jwt.RegisteredClaims{ID: "holder", ExpiresAt: jwt.NewNumericDate(exp)},
-	}))
-	h.must(holder, posixOwnershipKey, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
-	h.at(time.Second)
-	h.must(holder, posixOwnershipKey, filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
+	for _, leased := range []bool{false, true} { // whether the mount asks for a lease does not matter
+		t.Run(fmt.Sprintf("leased %v", leased), func(t *testing.T) {
+			h := newPosixOwnershipHarness(t, leeway)
+			exp := time.Now().Add(time.Hour).Truncate(time.Second)
+			h.start = exp.Add(-5 * time.Second)
+			h.at(0)
+			holder := h.client(signedScopeClaims(t, scopeTestKey, security.SeaweedFilerClaims{
+				AllowedPrefixes:  []string{"/locks"},
+				RegisteredClaims: jwt.RegisteredClaims{ID: "holder", ExpiresAt: jwt.NewNumericDate(exp)},
+			}))
+			ask := func(op filer_pb.PosixLockOp, lk *filer_pb.PosixLockRange) {
+				t.Helper()
+				if _, err := holder.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{Key: posixOwnershipKey, Op: op, Lock: lk, Leased: leased}); err != nil {
+					t.Fatalf("PosixLock %v: %v", op, err)
+				}
+			}
+			ask(filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 2, 7, false))
+			h.at(time.Second)
+			ask(filer_pb.PosixLockOp_KEEP_ALIVE, &filer_pb.PosixLockRange{Sid: 1})
 
-	h.at(5*time.Second + leeway - time.Nanosecond)
-	if h.grantable(posixOwnershipKey, false) {
-		t.Fatal("the lease should last until the token's expiry plus leeway")
-	}
-	h.at(5*time.Second + leeway)
-	if !h.grantable(posixOwnershipKey, false) {
-		t.Fatal("a renewal must not extend the lease past the token's expiry plus leeway")
+			h.at(5*time.Second + leeway - time.Nanosecond)
+			if h.grantable(posixOwnershipKey, false) {
+				t.Fatal("the lease should last until the token's expiry plus leeway")
+			}
+			h.at(5*time.Second + leeway)
+			if !h.grantable(posixOwnershipKey, false) {
+				t.Fatal("a renewal must not extend the lease past the token's expiry plus leeway")
+			}
+		})
 	}
 }
 

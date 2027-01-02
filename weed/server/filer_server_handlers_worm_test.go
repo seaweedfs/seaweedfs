@@ -220,7 +220,7 @@ func TestWriteOnceCheckKeepsExpiredEntries(t *testing.T) {
 		t.Fatalf("AddLocationConf: %v", err)
 	}
 
-	if enforced, err := server.wormEnforcedUnder(context.Background(), dir); err != nil || enforced {
+	if enforced, err := server.wormEnforcedUnder(context.Background(), dir, keptWriteOnce); err != nil || enforced {
 		t.Fatalf("wormEnforcedUnder = %v, %v", enforced, err)
 	}
 	for _, path := range []util.FullPath{dir, dir + "/old.txt"} {
@@ -237,10 +237,10 @@ func TestWormCheckKeepsRulesAcrossReload(t *testing.T) {
 	store.afterList = func(util.FullPath) {
 		server.filer.LoadFilerConf() // no filer.conf in the store
 	}
-	if enforced, err := server.wormEnforcedUnder(ctx, "/b/keep/sub"); err != nil || !enforced {
+	if enforced, err := server.wormEnforcedUnder(ctx, "/b/keep/sub", keptWriteOnce); err != nil || !enforced {
 		t.Fatalf("wormEnforcedUnder = %v, %v", enforced, err)
 	}
-	if enforced, err := server.wormEnforcedForEntry(ctx, path); err != nil || enforced {
+	if enforced, err := server.wormEnforcedForEntry(ctx, path, keptWriteOnce); err != nil || enforced {
 		t.Fatalf("after reload, wormEnforcedForEntry = %v, %v", enforced, err)
 	}
 }
@@ -368,7 +368,7 @@ type beforeCreateFiler struct {
 
 func (s *beforeCreateFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.before()
-	return s.FilerServer.CreateEntry(ctx, req)
+	return s.FilerServer.CreateEntry(s.withServedBucket(ctx, util.NewFullPath(req.Directory, req.Entry.Name)), req)
 }
 
 // The file changes at the owner of the bucket after the filer with the upload

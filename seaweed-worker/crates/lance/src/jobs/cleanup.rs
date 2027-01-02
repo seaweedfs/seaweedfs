@@ -184,8 +184,9 @@ impl JobHandler for CleanupVersionsHandler {
             1,
             MAX_MIN_VERSIONS,
         ) as usize;
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
@@ -308,8 +309,9 @@ impl JobHandler for CleanupVersionsHandler {
             MAX_MIN_VERSIONS,
         ) as usize;
 
-        let client = self.cluster.client()?;
-        let storage = self.cluster.storage()?;
+        let cluster = self.cluster.of(request.cluster_context.as_ref());
+        let client = cluster.client()?;
+        let storage = cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
         // A sort that stopped after its overwrite holds versions back until
         // its text-search fields are requested again.

@@ -91,6 +91,8 @@ func TestNotResourceAllowWithUnresolvedVariable(t *testing.T) {
 		{"arn:aws:s3:::test-bucket/other/key", nil, PolicyResultIndeterminate},
 		{"arn:aws:s3:::test-bucket/tenant-x/key", map[string]interface{}{"tenant": "tenant-x"}, PolicyResultIndeterminate},
 		{"arn:aws:s3:::test-bucket/tenant-y/key", map[string]interface{}{"tenant": "tenant-x"}, PolicyResultAllow},
+		{"arn:aws:s3:::test-bucket/tenant-y/key", map[string]interface{}{"tenant": []string{"tenant-x"}}, PolicyResultIndeterminate},
+		{"arn:aws:s3:::test-bucket/tenant-y/key", map[string]interface{}{"tenant": []interface{}{"tenant-x", "tenant-z"}}, PolicyResultIndeterminate},
 	} {
 		got := engine.EvaluatePolicy("test-bucket", &PolicyEvaluationArgs{
 			Action:    "s3:GetObject",

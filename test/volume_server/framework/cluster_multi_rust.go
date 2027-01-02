@@ -207,7 +207,7 @@ func (c *RustMultiVolumeCluster) startMaster(dataDir string) error {
 		"-defaultReplication=000",
 	}
 
-	c.masterCmd = exec.Command(c.weedBinary, args...)
+	c.masterCmd = testutil.ServerCommand(c.weedBinary, args...)
 	c.masterCmd.Dir = c.baseDir
 	c.masterCmd.Stdout = logFile
 	c.masterCmd.Stderr = logFile
@@ -231,7 +231,7 @@ func (c *RustMultiVolumeCluster) startRustVolume(index int, dataDir string) erro
 		dataDir,
 	)
 
-	cmd := exec.Command(c.rustVolumeBinary, args...)
+	cmd := testutil.ServerCommand(c.rustVolumeBinary, args...)
 	cmd.Dir = c.baseDir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

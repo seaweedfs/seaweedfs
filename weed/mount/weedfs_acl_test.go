@@ -810,6 +810,20 @@ func TestAccessACLKeepsTheTimeOfADirectory(t *testing.T) {
 	}
 }
 
+// The same when the directory is final and the ACL leaves its permissions.
+func TestAccessACLKeepsTheTimeOfAFinalDirectory(t *testing.T) {
+	a := newACLTest(t, "directory", 0o555, nil, func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 })
+	a.wfs.FilerConf = filer.NewFilerConf()
+	a.wfs.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/dir/", Worm: proto.Bool(true)})
+	a.wfs.setDirMtime(42, time.Unix(100, 5))
+	if code := a.setACL(plainACL(0o555)); code != fuse.OK {
+		t.Fatal(code)
+	}
+	if e := a.fake.entry.Attributes; e.Mtime != 100 || e.MtimeNs != 5 || e.Ctime <= 100 {
+		t.Fatalf("stored mtime %d.%d, ctime %d", e.Mtime, e.MtimeNs, e.Ctime)
+	}
+}
+
 // In a write-once folder a file is final once nobody may write it, whichever
 // way the permissions are taken away. They stay then, but the file still gets an
 // ACL that goes with them: tar --acls sets it after them.
@@ -822,6 +836,11 @@ func TestAccessACLMakesAFileFinal(t *testing.T) {
 			t.Errorf("%s: %v, final since %d", file, code, a.fake.entry.WormEnforcedAtTsNs)
 		}
 		named := bobsACL(4, 7, 5, 4, 4)
+		final := proto.Clone(a.fake.entry).(*filer_pb.Entry)
+		final.Attributes.Ctime = 10
+		if code := a.wfs.applyAccessACL("/dir/file", 42, named, final); code != fuse.OK || final.Attributes.Ctime == 10 {
+			t.Errorf("%s: %v, ctime %d after an ACL that keeps the mode", file, code, final.Attributes.Ctime)
+		}
 		for _, tc := range []struct {
 			acl, want []byte
 			code      fuse.Status

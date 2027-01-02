@@ -2,13 +2,11 @@ package s3api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -100,6 +98,12 @@ func (s3a *S3ApiServer) isVersionFileKey(object string, extended map[string][]by
 	return version != "" && s3a.hasVersionFileShape(object) && path.Base(s3_constants.NormalizeObjectKey(object)) == s3a.getVersionFileName(version)
 }
 
+// isStoredVersion is isVersionFileKey without the object of a key that ends in
+// ".versions/v_null": the only null version in such a folder is a delete marker.
+func (s3a *S3ApiServer) isStoredVersion(object string, extended map[string][]byte) bool {
+	return s3a.isVersionFileKey(object, extended) && s3lifecycle.VersionIDOfFile(path.Base(object), extended) != ""
+}
+
 func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	key := strings.TrimSuffix(s3_constants.NormalizeObjectKey(object), "/")
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))
@@ -164,14 +168,11 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		if data, exists := extended[s3_constants.ExtAmzAclKey]; exists {
 			// An explicitly stored ACL replaces the legacy bucket-ACL fallback.
 			// Empty, malformed and non-public ACLs must not grant anonymous read.
-			var grants []*s3.Grant
-			if json.Unmarshal(data, &grants) == nil {
-				for _, grant := range grants {
-					if grant != nil && grant.Grantee != nil && grant.Grantee.Type != nil && *grant.Grantee.Type == "Group" &&
-						grant.Grantee.URI != nil && *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers && grant.Permission != nil &&
-						(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
-						return s3err.ErrNone
-					}
+			for _, grant := range parseAclGrants(data) {
+				if grant.Grantee != nil && grant.Grantee.Type != nil && *grant.Grantee.Type == "Group" &&
+					grant.Grantee.URI != nil && *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers && grant.Permission != nil &&
+					(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
+					return s3err.ErrNone
 				}
 			}
 			return s3err.ErrAccessDenied

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,4 +92,38 @@ func TestHardLinksStayInTheirBucket(t *testing.T) {
 	require.Equal(t, map[string]bool{chunk: true}, h.deleted)
 	_, err = f.Store.KvGet(filer.WithKvPath(ctx, here.path("x")), x.HardLinkId)
 	require.ErrorIs(t, err, filer.ErrKvNotFound)
+}
+
+// An empty bucket that a folder is renamed to keeps its database, which the
+// rename writes to.
+func TestRenameFolderOverEmptyBucket(t *testing.T) {
+	swapNotificationQueue(t, &captureQueue{})
+	f := newRenameTestFiler(t, newLevelDB3Store(t))
+	f.DirBucketsPath = "/buckets"
+	// there is no master to delete a collection of the bucket alone
+	require.NoError(t, f.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/other", Collection: "test_gold"}))
+	fs := &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+	ctx := context.Background()
+	create := func(dir, name string, mode os.FileMode) {
+		attributes := raceFileAttributes()
+		attributes.FileMode = uint32(mode)
+		_, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{
+			Name: name, IsDirectory: mode.IsDir(), Attributes: attributes,
+		}})
+		require.NoError(t, err)
+	}
+	create("/buckets", "gold", os.ModeDir|0755)
+	create("/buckets/gold", "old", 0644)
+	_, err := fs.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/buckets/gold", Name: "old"})
+	require.NoError(t, err)
+	create("/plain/sub", "file", 0644)
+
+	_, err = fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "plain", NewDirectory: "/buckets", NewName: "gold",
+	})
+	require.NoError(t, err)
+	_, err = f.FindEntry(ctx, "/buckets/gold/sub/file")
+	require.NoError(t, err)
+	_, err = f.FindEntry(ctx, "/plain")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
 }

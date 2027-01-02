@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse/ssetest"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -17,6 +18,16 @@ import (
 // record keeps only metadataLocation. Maintenance must follow it or the table
 // is skipped on every scan.
 func TestLoadCurrentMetadataFollowsMetadataLocation(t *testing.T) {
+	ssetest.UseKEK(t)
+	t.Run("plain", func(t *testing.T) {
+		testLoadCurrentMetadata(t, func(content []byte) *filer_pb.Entry { return &filer_pb.Entry{Content: content} })
+	})
+	t.Run("encrypted", func(t *testing.T) {
+		testLoadCurrentMetadata(t, func(content []byte) *filer_pb.Entry { return ssetest.Inline(t, content) })
+	})
+}
+
+func testLoadCurrentMetadata(t *testing.T, store func(content []byte) *filer_pb.Entry) {
 	fs, client := startFakeFiler(t)
 	ctx := context.Background()
 
@@ -42,11 +53,10 @@ func TestLoadCurrentMetadataFollowsMetadataLocation(t *testing.T) {
 		Name:        setup.Namespace,
 		IsDirectory: true,
 	})
-	fs.putEntry(path.Join(tableDir, "metadata"), metadataFileName, &filer_pb.Entry{
-		Name:       metadataFileName,
-		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(len(metaJSON))},
-		Content:    metaJSON,
-	})
+	file := store(metaJSON)
+	file.Name = metadataFileName
+	file.Attributes = &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(len(metaJSON))}
+	fs.putEntry(path.Join(tableDir, "metadata"), metadataFileName, file)
 
 	xattr, err := json.Marshal(map[string]interface{}{
 		"metadataVersion":  7,

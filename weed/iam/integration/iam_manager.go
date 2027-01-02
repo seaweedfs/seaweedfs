@@ -25,8 +25,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // maxPoliciesForEvaluation defines an upper bound on the number of policies that
@@ -69,12 +72,14 @@ type IAMManager struct {
 	oidcAuditSink        OIDCProviderAuditSink
 	revocationStore      SessionRevocationStore
 	filerAddressProvider func() string // Function to get current filer address
+	filerDialOption                    // set before Initialize, which passes it to the stores
 	initialized          bool
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
 // (default), GlogAuditSink is used so events still surface in logs.
 func (m *IAMManager) SetOIDCProviderAuditSink(sink OIDCProviderAuditSink) {
+	passGrpcDialOption(sink, m.grpcDialOption)
 	m.oidcAuditSink = sink
 }
 
@@ -102,6 +107,7 @@ func (m *IAMManager) emitOIDCAudit(ctx context.Context, eventType OIDCProviderAu
 // session is considered live until natural expiry). Operators who want
 // revocation must wire a store explicitly.
 func (m *IAMManager) SetSessionRevocationStore(store SessionRevocationStore) {
+	passGrpcDialOption(store, m.grpcDialOption)
 	m.revocationStore = store
 }
 
@@ -816,12 +822,18 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	if err := m.policyEngine.InitializeWithProvider(config.Policy, m.filerAddressProvider); err != nil {
 		return fmt.Errorf("failed to initialize policy engine: %w", err)
 	}
+	if m.grpcDialOption != nil {
+		m.policyEngine.SetFilerClient(func(_ context.Context, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+			return pb.WithGrpcFilerClient(streamingMode, 0, pb.ServerAddress(m.getFilerAddress()), m.grpcDialOption, security.FilerAdminToken, fn)
+		})
+	}
 
 	// Initialize role store
 	roleStore, err := m.createRoleStoreWithProvider(config.Roles, m.filerAddressProvider)
 	if err != nil {
 		return fmt.Errorf("failed to initialize role store: %w", err)
 	}
+	passGrpcDialOption(roleStore, m.grpcDialOption)
 	m.roleStore = roleStore
 
 	// Initialize OIDC provider store
@@ -840,6 +852,7 @@ func (m *IAMManager) initOIDCProviderStore(config *IAMConfig) error {
 	if err != nil {
 		return err
 	}
+	passGrpcDialOption(store, m.grpcDialOption)
 	m.staticOIDCProviders = staticOIDCProviderRecords(config.STS)
 	m.installOIDCProviderStore(store)
 	return nil
@@ -1521,6 +1534,14 @@ func (m *IAMManager) RoleStoreDirectory() string {
 	return ""
 }
 
+// OIDCProviderStoreDirectory is RoleStoreDirectory for the OIDC provider store.
+func (m *IAMManager) OIDCProviderStoreDirectory() string {
+	if filerStore, ok := m.currentOIDCProviderStore().(*FilerOIDCProviderStore); ok {
+		return filerStore.basePath
+	}
+	return ""
+}
+
 func (m *IAMManager) GetRole(ctx context.Context, roleName string) (*RoleDefinition, error) {
 	if !m.initialized {
 		return nil, fmt.Errorf("IAM manager not initialized")
@@ -1625,9 +1646,14 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 		return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 	}
 
+	// Before the role is looked up: what an unverified caller is told does not
+	// depend on it. STS validates the token again with the provider for its account.
+	if err := m.stsService.CheckWebIdentityToken(ctx, request.WebIdentityToken); err != nil {
+		return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+	}
 	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))
+		return nil, webIdentityRoleError(utils.ExtractRoleNameFromArn(request.RoleArn), err)
 	}
 	// STS takes the account whose provider validates the token from the ARN.
 	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
@@ -1636,13 +1662,20 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 	// validating the token must be either global (AccountID="") or also live
 	// in account A.
 	if err := m.enforceProviderAccountScope(ctx, request); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
+	}
+	// The provider for that account can refuse a token that another one accepts.
+	if _, _, err := m.stsService.ValidateWebIdentityTokenForAccount(ctx, request.WebIdentityToken, utils.ParseRoleARN(request.RoleArn).AccountID); err != nil {
+		if errors.Is(err, sts.ErrTypedTokenExpired) {
+			return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Validate trust policy before allowing STS to assume the role
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
-		return nil, fmt.Errorf("trust policy validation failed: %w", err)
+		return nil, fmt.Errorf("%w: trust policy validation failed: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Apply role-level MaxSessionDuration cap. The STS service still applies
@@ -1653,6 +1686,14 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 
 	// Use STS service to assume the role
 	return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
+}
+
+// webIdentityRoleError tells a role that does not exist from one that could not be read.
+func webIdentityRoleError(roleName string, err error) error {
+	if roleName != "" && !errors.Is(err, ErrRoleNotFound) {
+		return fmt.Errorf("%w: %w", sts.ErrTypedInternal, err)
+	}
+	return fmt.Errorf("%w: role not found: %s", sts.ErrTypedRoleAssumptionDenied, roleName)
 }
 
 // enforceProviderAccountScope checks that the OIDC provider matching the
@@ -1832,9 +1873,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// in between.
 	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
-		if m.stsService.IsIssuer(request.SessionToken) || !isOIDCToken(request.SessionToken) {
+		if issued, oidc := m.tokenOrigin(ctx, request.SessionToken); issued || !oidc {
 			var err error
-			sessionInfo, err = m.stsService.ValidateSessionToken(ctx, request.SessionToken)
+			sessionInfo, err = m.validateSessionToken(ctx, request.SessionToken)
 			if err != nil {
 				return false, fmt.Errorf("invalid session: %w", err)
 			}
@@ -2134,9 +2175,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
 	var role *RoleDefinition
-	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
+	oidc := false
+	if sessionToken != "" && m.stsService != nil {
+		_, oidc = m.tokenOrigin(ctx, sessionToken)
+	}
+	if sessionToken != "" && m.stsService != nil && !oidc {
 		var err error
-		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
+		sessionInfo, err = m.validateSessionToken(ctx, sessionToken)
 		if err != nil {
 			return false, fmt.Errorf("session validation failed: %w", err)
 		}
@@ -2319,11 +2364,6 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Map subject to aws:userid as well for compatibility
 			requestContext["aws:userid"] = sub
 		}
-		// One audience or a list of them, which a Kubernetes token has
-		switch aud := tokenClaims["aud"].(type) {
-		case string, []interface{}:
-			requestContext["oidc:aud"] = aud
-		}
 		// Custom claims can be prefixed if needed, but for "be 100% compatible with AWS",
 		// we should rely on standard OIDC claims.
 
@@ -2331,7 +2371,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		// This enables checking claims like "oidc:roles", "oidc:groups", "oidc:email", etc.
 		for k, v := range tokenClaims {
 			// Skip claims we've already handled explicitly or shouldn't expose
-			if k == "iss" || k == "sub" || k == "aud" {
+			if k == "iss" || k == "sub" {
 				continue
 			}
 
@@ -2481,8 +2521,14 @@ func parseJWTTokenForTrustPolicy(tokenString string) (map[string]interface{}, er
 	}
 
 	var claims map[string]interface{}
-	if err := json.Unmarshal(decoded, &claims); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(decoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&claims); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal JWT claims: %w", err)
+	}
+	// As the policies of a role and of a bucket see them.
+	for name, claim := range claims {
+		claims[name] = oidc.ClaimAttribute(claim)
 	}
 
 	return claims, nil
@@ -2556,7 +2602,7 @@ func (m *IAMManager) ValidateTrustPolicyForWebIdentity(ctx context.Context, role
 	// Get role definition
 	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if err != nil {
-		return fmt.Errorf("role not found: %s", roleName)
+		return webIdentityRoleError(roleName, err)
 	}
 
 	// Use existing trust policy validation logic

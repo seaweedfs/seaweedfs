@@ -73,7 +73,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
 		// Auto-create bucket if it doesn't exist (requires Admin permission)
-		if !s3a.handleAutoCreateBucket(w, r, bucket, "NewMultipartUploadHandler") {
+		if !s3a.handleAutoCreateBucket(w, r, bucket, object, "NewMultipartUploadHandler") {
 			return
 		}
 	} else if err != s3err.ErrNone {
@@ -218,6 +218,10 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	// This implements AWS S3 behavior where conditional headers apply to CompleteMultipartUpload
 	if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
 		glog.V(3).Infof("CompleteMultipartUploadHandler: Conditional header check failed for %s/%s", bucket, object)
+		// The answer tells what is stored now, so the policy is asked about that first.
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(s3_constants.ACTION_WRITE), "CompleteMultipartUploadHandler"); code != s3err.ErrNone {
+			errCode = code
+		}
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}

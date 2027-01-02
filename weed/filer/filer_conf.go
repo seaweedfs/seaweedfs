@@ -383,18 +383,20 @@ func ClonePathConf(src *filer_pb.FilerConf_PathConf) *filer_pb.FilerConf_PathCon
 		WormGracePeriodSeconds:   src.WormGracePeriodSeconds,
 		WormRetentionTimeSeconds: src.WormRetentionTimeSeconds,
 		FilerCopies:              filerCopies,
+		ReadOnlyLocked:           src.ReadOnlyLocked,
 	}
 }
 
 // ApplyBucketQuotaReadOnly sets read-only when usedSize exceeds quota and clears it
-// once back under, reporting whether the flag changed. A non-positive quota is left
-// untouched so a manually locked bucket is never reopened.
+// once back under, reporting whether the flag changed. Without a quota, or with a lock
+// that an operator has set, nothing changes.
 func (fc *FilerConf) ApplyBucketQuotaReadOnly(locationPrefix string, usedSize, quota float64) (readOnly, changed bool) {
-	if quota <= 0 {
-		return fc.MatchStorageRule(locationPrefix).ReadOnly, false
+	rule := fc.MatchStorageRule(locationPrefix)
+	if quota <= 0 || rule.ReadOnlyLocked {
+		return rule.ReadOnly, false
 	}
 
-	locConf := ClonePathConf(fc.MatchStorageRule(locationPrefix))
+	locConf := ClonePathConf(rule)
 	locConf.LocationPrefix = locationPrefix
 	wasReadOnly := locConf.ReadOnly
 
@@ -430,10 +432,11 @@ func (rules StorageRules) ReadOnlyOnlyAt(path, locationPrefix string) (only bool
 
 // ClearReadOnly clears the read-only flag on the rule at exactly locationPrefix,
 // reporting whether the flag was set. This is the explicit unlock for a flag that
-// ApplyBucketQuotaReadOnly can no longer clear once the quota is gone.
+// ApplyBucketQuotaReadOnly can no longer clear once the quota is gone, and not for
+// a lock that an operator has set.
 func (fc *FilerConf) ClearReadOnly(locationPrefix string) (changed bool) {
 	locConf, found := fc.GetLocationConf(locationPrefix)
-	if !found || !locConf.ReadOnly {
+	if !found || !locConf.ReadOnly || locConf.ReadOnlyLocked {
 		return false
 	}
 	locConf.ReadOnly = false
@@ -711,6 +714,7 @@ func mergePathConf(a, b *filer_pb.FilerConf_PathConf) {
 		a.VolumeGrowthCount = b.VolumeGrowthCount
 	}
 	a.ReadOnly = b.ReadOnly || a.ReadOnly
+	a.ReadOnlyLocked = b.ReadOnlyLocked || a.ReadOnlyLocked
 	if b.MaxFileNameLength > 0 {
 		a.MaxFileNameLength = b.MaxFileNameLength
 	}

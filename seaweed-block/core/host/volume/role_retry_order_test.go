@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -242,4 +243,46 @@ func TestDirectSupportingCompletionNeverLandsAfterANewerTransition(t *testing.T)
 			}
 		})
 	}
+}
+
+// A blockmaster that has just started sends the line again before it has heard
+// from this replica: without it. The replica keeps its role, or the primary
+// loses the connection and, when both replicas do so, a sync of the guest
+// fails. Another line without this replica does take the role.
+func TestALineThatComesAgainWithoutThisReplicaKeepsItsRole(t *testing.T) {
+	log := &orderLog{}
+	h, err := New(Config{MasterAddr: "127.0.0.1:1", ServerID: "sB", VolumeID: "vol1", ReplicaID: "rB", DataAddr: "127.0.0.1:5", CtrlAddr: "127.0.0.1:6"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.adpt = &heldAdapter{log: log}
+	if err := h.SetSelfFence(&orderListener{log: log}); err != nil {
+		t.Fatal(err)
+	}
+	line := func(primary string, epoch, version uint64) *control.AssignmentFact {
+		return &control.AssignmentFact{VolumeId: "vol1", ReplicaId: primary, Epoch: epoch, EndpointVersion: version, DataAddr: "127.0.0.1:3", CtrlAddr: "127.0.0.1:4", PeerSetGeneration: epoch<<32 | version}
+	}
+	expect := func(when string, want ...string) {
+		t.Helper()
+		if got := log.snapshot(); !slices.Equal(got, want) {
+			t.Fatalf("%s: %v, want %v", when, got, want)
+		}
+	}
+	h.applyFact(line("rA", 1, 1))
+	expect("never listed", "primary@1")
+	h.applyFact(supportingFact(2))
+	expect("listed", "primary@1", "replica@2", "assign@2")
+	h.applyFact(line("rA", 2, 1))
+	h.applyFact(line("rA", 2, 1))
+	expect("the same line without it, twice", "primary@1", "replica@2", "assign@2")
+	h.applyFact(line("rA", 2, 2))
+	expect("another endpoint version without it", "primary@1", "replica@2", "assign@2", "primary@2")
+	h.applyFact(line("rA", 2, 2))
+	expect("the same again, with no role to keep", "primary@1", "replica@2", "assign@2", "primary@2", "primary@2")
+	h.applyFact(supportingFact(3))
+	h.applyFact(line("rA", 4, 1))
+	expect("a later epoch without it", "primary@1", "replica@2", "assign@2", "primary@2", "primary@2", "replica@3", "assign@3", "primary@4")
+	h.applyFact(supportingFact(5))
+	h.applyFact(line("rC", 5, 1))
+	expect("another primary without it", "primary@1", "replica@2", "assign@2", "primary@2", "primary@2", "replica@3", "assign@3", "primary@4", "replica@5", "assign@5", "primary@5")
 }

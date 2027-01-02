@@ -36,13 +36,27 @@ type remoteCacheMaster struct {
 	grpcPort int
 }
 
-func (m *remoteCacheMaster) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.Ttl != "" {
+		return &master_pb.AssignResponse{Error: "a volume that expires, ttl " + req.Ttl}, nil
+	}
 	id := m.next.Add(1)
 	return &master_pb.AssignResponse{
 		Fid:      fmt.Sprintf("%d,%x%08x", id, id, 0xc0de),
 		Count:    1,
 		Location: &master_pb.Location{Url: m.volume.ToHttpAddress(), PublicUrl: m.volume.ToHttpAddress(), GrpcPort: uint32(m.grpcPort)},
 	}, nil
+}
+
+func (m *remoteCacheMaster) LookupVolume(_ context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	resp := &master_pb.LookupVolumeResponse{}
+	for _, vid := range req.VolumeOrFileIds {
+		resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
+			VolumeOrFileId: vid,
+			Locations:      []*master_pb.Location{{Url: m.volume.ToHttpAddress(), PublicUrl: m.volume.ToHttpAddress()}},
+		})
+	}
+	return resp, nil
 }
 
 // remoteCacheVolume accepts every remote fetch without storing anything.
@@ -55,7 +69,7 @@ func (remoteCacheVolume) FetchAndWriteNeedle(context.Context, *volume_server_pb.
 }
 
 // startRemoteCacheCluster points fs at a fake master that assigns every chunk
-// to volume.
+// to volume, which serves them over HTTP too if it can.
 func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server_pb.VolumeServerServer) *remoteCacheMaster {
 	t.Helper()
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
@@ -69,6 +83,12 @@ func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server
 	volume_server_pb.RegisterVolumeServerServer(volumeServer, volume)
 	go volumeServer.Serve(lis)
 	t.Cleanup(volumeServer.Stop)
+
+	if chunks, ok := volume.(http.Handler); ok {
+		web := httptest.NewServer(chunks)
+		t.Cleanup(web.Close)
+		volumeAddr = pb.ServerAddress(web.Listener.Addr().String())
+	}
 
 	master := &remoteCacheMaster{volume: volumeAddr, grpcPort: port}
 	master.volumeHost = volumeAddr.ToHttpAddress()
@@ -102,6 +122,9 @@ func TestCacheRemoteObjectLogTsNsAcrossClockStep(t *testing.T) {
 	require.NotNil(t, resp.MetadataEvent, "cache commit logged no event")
 	require.Greater(t, resp.LogTsNs, floor, "fence below the log floor")
 	require.Less(t, resp.LogTsNs, resp.MetadataEvent.TsNs, "fence not below the commit's event")
+	// A copy of the object onto itself replaces what it got here only.
+	unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry}
+	require.True(t, clauseSatisfied(unchanged, store.entries["/buckets/b/obj.bin"]), "the answer is not the stored entry")
 }
 
 // remoteStatClient reports every object as present on the remote.

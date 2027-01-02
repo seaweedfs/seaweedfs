@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -107,7 +108,7 @@ func TestSuspendedDeleteOfAnObjectStoredOnADirectory(t *testing.T) {
 			}
 			f.afterTxn = func(*filer_pb.ObjectTransactionRequest) {
 				f.afterTxn = nil
-				require.NoError(t, s3a.finalizeSuspendedNullWrite(s3a.objectWriteOwner("b", "k"), "b", "k", s3_constants.ExtETagKey, "written"))
+				require.NoError(t, s3a.finalizeSuspendedNullWrite(context.Background(), s3a.objectWriteOwner("b", "k"), "b", "k", s3_constants.ExtETagKey, "written"))
 			}
 			require.Equal(t, s3err.ErrNone, deleteSuspendedK(s3a))
 			require.True(t, requireNullOrDeleted(t, s3a, "after the delete"))
@@ -248,7 +249,7 @@ func TestSuspendedNullWriteCleanupKeepsALaterDelete(t *testing.T) {
 					}
 				}
 			}
-			require.NoError(t, s3a.finalizeSuspendedNullWrite("", "b", "k", s3_constants.ExtETagKey, "new"))
+			require.NoError(t, s3a.finalizeSuspendedNullWrite(context.Background(), "", "b", "k", s3_constants.ExtETagKey, "new"))
 			f.beforeLookup = nil
 			require.Equal(t, transactions, requireNullOrDeleted(t, s3a, "after the cleanup"))
 		})

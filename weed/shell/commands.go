@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type CommandEnv struct {
 	locker       *exclusive_locks.ExclusiveLocker
 	noLock       bool
 	forceNoLock  bool
+	perGroup     bool // made by ForFilerGroup
 	verbose      bool
 	filerMu      sync.Mutex
 }
@@ -221,7 +223,13 @@ func (ce *CommandEnv) discoverFiler() {
 				break
 			}
 			if listErr == nil {
-				if others, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true); err == nil {
+				hintCtx, cancelHint := context.WithTimeout(ctx, time.Second)
+				others, err := ce.listClusterNodesOf(hintCtx, cluster.FilerType, true)
+				cancelHint()
+				if err == nil {
+					others = slices.DeleteFunc(others, func(node *master_pb.ListClusterNodesResponse_ClusterNode) bool {
+						return node.FilerGroup == *ce.option.FilerGroup
+					})
 					if hint = filerGroupsHint(others); hint != "" && !hinted && time.Since(start) > otherFilerGroupsWait {
 						hinted = true
 						fmt.Fprintf(os.Stderr, "waiting for a filer of filer group %q%s\n", *ce.option.FilerGroup, hint)

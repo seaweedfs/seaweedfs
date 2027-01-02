@@ -695,10 +695,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 			manifestUnresolved := false
 			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(context.Background(), filer.LookupFn(c.env), entry.Entry.GetChunks(), 0, math.MaxInt64, nil, true)
 			if resolveErr != nil {
-				if c.restore == nil {
-					return fmt.Errorf("failed to ResolveChunkManifest: %+v", resolveErr)
-				}
-				// a missing manifest needle may be restorable
+				// a missing manifest needle may be restorable or the entry prunable
 				fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
 				dataChunks, manifestChunks, manifestUnresolved = readableChunks(filer.LookupFn(c.env), entry.Entry.GetChunks(), math.MaxInt64), nil, true
 			}
