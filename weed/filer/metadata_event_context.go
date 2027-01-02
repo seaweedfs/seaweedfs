@@ -82,6 +82,18 @@ func noteTakenAway(ctx context.Context, entry *Entry) {
 	}
 }
 
+type replacedRequiredKey struct{}
+
+// WithReplacedRequired has CreateEntry fail with ErrPreconditionFailed if another filer
+// deletes or renames the file that it was about to replace: the caller's check was on it.
+func WithReplacedRequired(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replacedRequiredKey{}, true)
+}
+
+func replacedRequired(ctx context.Context) bool {
+	return ctx.Value(replacedRequiredKey{}) == true
+}
+
 type linkableRefusedKey struct{}
 
 // ErrReplacesLinkable is of a write that WithLinkableRefused has refused.

@@ -989,6 +989,9 @@ func isPlainFile(entry *Entry) bool {
 // gone with the file: false, nil.
 func (f *Filer) CreatesAgain(ctx context.Context, old, entry *Entry, exclusive bool) (bool, error) {
 	noteTakenAway(ctx, old)
+	if replacedRequired(ctx) {
+		return false, fmt.Errorf("%s was deleted or renamed after it was checked: %w", entry.FullPath, filer_pb.ErrPreconditionFailed)
+	}
 	if exclusive || !isPlainFile(old) || !isPlainFile(entry) {
 		return true, nil
 	}

@@ -811,7 +811,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	if !routed {
 		if condition != nil {
-			dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+			dbErr = fs.filer.CreateEntry(withConditionKept(context.WithoutCancel(ctx), condition), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
 		} else {
 			routed, dbErr = fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, skipParents, so.MaxFileNameLength)
 		}

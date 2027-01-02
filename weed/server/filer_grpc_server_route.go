@@ -122,6 +122,9 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 // an entry stored in spite of err.
 func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
 	create := func(ctx context.Context) error {
+		if existing != nil {
+			ctx = filer.WithReplacedRequired(ctx)
+		}
 		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
 	}
 	if !fs.ownerSharesStore(entry.FullPath) {

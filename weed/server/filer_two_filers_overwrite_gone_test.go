@@ -74,6 +74,7 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 			appends   bool
 			size      uint64
 			mount     bool // does not ask for the folder
+			checked   bool // under a condition that only the file as it was meets
 			stored    bool
 			errorCode filer_pb.FilerError
 		}{
@@ -81,6 +82,7 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 			{name: "all new, by a mount", chunks: []string{second}, mount: true, stored: true},
 			{name: "all new over the old, by a mount", chunks: []string{first, second}, mount: true, stored: true},
 			{name: "all new, and written twice", chunks: []string{covered, second}, stored: true},
+			{name: "all new, for the file as it was", chunks: []string{second}, checked: true, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
 			{name: "an append", chunks: []string{first, second}, appends: true, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
 			{name: "a larger size", chunks: []string{first}, size: 100, errorCode: filer_pb.FilerError_PRECONDITION_FAILED},
 			{name: "a change of attributes", chunks: []string{first}},
@@ -111,8 +113,12 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 					if expected != nil {
 						req.Entry.Attributes.FileSize = tc.size
 						req.Entry.Chunks[0].ModifiedTsNs = expected.Chunks[0].ModifiedTsNs
-						if !take.refuses { // there the transaction would see to it
-							req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
+						clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{"another"}}
+						if tc.checked {
+							clause = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
+						}
+						if tc.checked || !take.refuses {
+							req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}
 						}
 					}
 					resp, err := h.b.CreateEntry(ctx, req)
@@ -257,6 +263,67 @@ func TestOverwriteOfARenamedFileLeavesItWhatIsInItsManifest(t *testing.T) {
 				fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) {
 					t.Errorf("%d chunks of the renamed file are deleted", len(fileIds))
 				})
+			}
+		})
+	}
+}
+
+// An object is put under If-Match, and another filer renames the one that matched right
+// before the update: the name has no object then that could match.
+func TestConditionalPutOfAnObjectThatAnotherFilerRenames(t *testing.T) {
+	const first, second = "3,01637037d6", "4,02637037d6"
+	swapNotificationQueue(t, &captureQueue{})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		kind       filer_pb.WriteCondition_Kind
+		onMutation bool
+		errorCode  filer_pb.FilerError
+	}{
+		{"must exist", filer_pb.WriteCondition_IF_EXISTS, false, filer_pb.FilerError_PRECONDITION_FAILED},
+		{"must exist for the put", filer_pb.WriteCondition_IF_EXISTS, true, filer_pb.FilerError_PRECONDITION_FAILED},
+		{"holds without it", filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := newRenameTestStore()
+			h := newRacingFilers(t, shared)
+			req := raceTestCreateRequest("/ckpt/f", false)
+			req.Entry.Chunks = raceChunk(first)
+			if resp, err := h.b.CreateEntry(ctx, req); err != nil || resp.Error != "" {
+				t.Fatalf("create: %v %v", err, resp)
+			}
+			h.b.filer.Store = filer.NewFilerStoreWrapper(&updatingStore{racingStore: &racingStore{shared}, act: func() {
+				if _, err := h.a.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/ckpt", OldName: "f", NewDirectory: "/ckpt", NewName: "g"}); err != nil {
+					t.Errorf("rename: %v", err)
+				}
+			}})
+			condition := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: tc.kind, Etags: []string{"another"}}}}
+			put := raceTestCreateRequest("/ckpt/f", false)
+			put.Entry.Chunks = raceChunk(second)
+			mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: "/ckpt", Entry: put.Entry}
+			txn := &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/f", Mutations: []*filer_pb.ObjectMutation{mutation}}
+			if tc.onMutation {
+				mutation.Condition = condition
+			} else {
+				txn.Condition = condition
+			}
+			resp, err := h.b.ObjectTransaction(ctx, txn)
+			if err != nil || resp.ErrorCode != tc.errorCode || tc.errorCode == 0 && resp.Error != "" {
+				t.Errorf("the put is answered with %v %v, want %v", resp, err, tc.errorCode)
+			}
+			// the gateway takes a failed mutation for the condition of that one
+			if tc.errorCode != 0 && (resp.FailedMutation != nil) != tc.onMutation {
+				t.Errorf("failed mutation: %v", resp.FailedMutation)
+			}
+			if entry, err := h.a.filer.FindEntry(ctx, "/ckpt/f"); (err == nil) != (tc.errorCode == 0) {
+				t.Errorf("/ckpt/f is %v (%v)", entry, err)
+			}
+			if moved, err := h.a.filer.FindEntry(ctx, "/ckpt/g"); err != nil || !readsChunk(moved, first) {
+				t.Errorf("/ckpt/g is %v (%v), want the renamed object", moved, err)
+			}
+			h.drainDeletions()
+			if h.deleted[first] {
+				t.Error("the chunk of the renamed object is deleted")
 			}
 		})
 	}

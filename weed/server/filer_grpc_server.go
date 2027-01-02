@@ -543,7 +543,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var takenAway []*filer.Entry
-	ctx = filer.WithTakenAwayNoted(ctx, &takenAway)
+	ctx = withConditionKept(filer.WithTakenAwayNoted(ctx, &takenAway), req.Condition)
 	var createErr error
 	if transactional {
 		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
@@ -946,11 +946,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 
 	var checked *filer.Entry
+	var conditionPath util.FullPath
 	if conditionIsSet(req.Condition) {
 		// The condition is evaluated against condition_key when set (e.g. a
 		// version entry whose WORM guards gate the delete), while the lock stays
 		// on lock_key (the object, serializing the pointer recompute).
-		conditionPath := lockPath
+		conditionPath = lockPath
 		if req.ConditionKey != "" {
 			conditionPath = util.FullPath(req.ConditionKey)
 		}
@@ -1068,6 +1069,17 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.FailedMutation = &failed
 			return resp, nil
 		}
+		conditionLost := false // if the put is refused
+		if m.Type == filer_pb.ObjectMutation_PUT {
+			written := mutationPath(m)
+			if conditionPath == written {
+				held = withConditionKept(held, req.Condition)
+				conditionLost = conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, nil)
+			}
+			if m.ConditionKey == "" || util.FullPath(m.ConditionKey) == written {
+				held = withConditionKept(held, m.Condition)
+			}
+		}
 		cleanup, err := fs.applyObjectMutation(held, m, req.IsFromOtherCluster, req.Signatures)
 		release()
 		if cleanup != nil {
@@ -1084,6 +1096,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
 			resp = failedMutation(i, err)
+			if i == 0 && conditionLost && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+				resp.FailedMutation = nil // as when the condition is checked
+			}
 			return resp, nil
 		}
 	}
