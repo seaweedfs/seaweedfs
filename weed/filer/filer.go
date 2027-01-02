@@ -656,6 +656,10 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
+// prefetchTimeout bounds PrefetchEntries. The lookups after it have the store's own, longer
+// limits, and a caller that holds locks should not wait for a store that is down twice.
+const prefetchTimeout = time.Second
+
 // PrefetchEntries reads the entries at paths for the lookups that the transaction of ctx
 // makes next, with one request instead of one for each. A store that cannot do that is
 // left alone, and after a failure the lookups ask for themselves.
@@ -674,7 +678,9 @@ func (f *Filer) PrefetchEntries(ctx context.Context, paths ...util.FullPath) {
 	if len(paths) < 2 {
 		return
 	}
-	if err := prefetching.PrefetchEntries(context.WithoutCancel(ctx), paths); err != nil {
+	prefetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), prefetchTimeout)
+	defer cancel()
+	if err := prefetching.PrefetchEntries(prefetchCtx, paths); err != nil {
 		glog.V(1).InfofCtx(ctx, "read %v ahead: %v", paths, err)
 	}
 }

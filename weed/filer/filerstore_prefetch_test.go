@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -41,4 +42,27 @@ func TestPrefetchIsForTheStoreOfTheTransaction(t *testing.T) {
 		t.Errorf("read ahead from the other store: %v", other.read)
 	}
 	(&Filer{Store: NewFilerStoreWrapper(newStubFilerStore())}).PrefetchEntries(inTransaction, "/a", "/b") // has no such call
+}
+
+type unreachableTestStore struct {
+	FilerStore
+}
+
+func (s *unreachableTestStore) PrefetchEntries(ctx context.Context, _ []util.FullPath) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestPrefetchGivesUpOnAStoreThatDoesNotAnswer(t *testing.T) {
+	f := &Filer{Store: NewFilerStoreWrapper(&unreachableTestStore{FilerStore: newStubFilerStore()})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.PrefetchEntries(context.WithValue(context.Background(), storeTransactionKey{}, true), "/a", "/b")
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * prefetchTimeout):
+		t.Fatal("still waiting for the store")
+	}
 }
