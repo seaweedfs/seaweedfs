@@ -552,10 +552,10 @@ func TestNoteTakenName(t *testing.T) {
 func TestNoteTakenNameGivesUpNameLease(t *testing.T) {
 	wfs, _, fh, _ := openPeerUnlinkTestFile(t)
 	wfs.option.SSES3CSIWrite = true
-	fh.dlmLock = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
-		StartLongLivedLock("/tmp", "the open file", nil, time.Second)
+	fh.dlmLock.Store(cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
+		StartLongLivedLock("/tmp", "the open file", nil, time.Second))
 	wfs.noteTakenName(fh, "/tmp")
-	if fh.dlmLock != nil {
+	if fh.dlmLock.Load() != nil {
 		t.Error("the handle kept the lease of the name it lost")
 	}
 }
