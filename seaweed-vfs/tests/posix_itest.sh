@@ -265,6 +265,65 @@ else
     fail "mkfifo: $err"
 fi
 
+# ---- a folder with the set-group-ID bit -----------------------------------
+got=$(python3 - "$TD/team" <<'PY' 2>&1
+import os, stat, sys, time
+top, root = sys.argv[1], os.geteuid() == 0
+others = [1] if root else [g for g in os.getgroups() if g != os.getegid()]
+if not others:
+    sys.exit("skip: needs a second group")
+os.umask(0o022)
+os.mkdir(top)
+os.chown(top, -1, others[0])
+os.chmod(top, 0o2777)
+os.chdir(top)
+
+def create(name, mode=0o644):
+    os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode))
+
+def check(name):
+    st = os.lstat(name)
+    if st.st_gid != others[0] or stat.S_ISDIR(st.st_mode) != bool(st.st_mode & stat.S_ISGID):
+        print(name, "has group", st.st_gid, "and mode", oct(st.st_mode))
+
+create("file")
+os.mkdir("dir")
+os.mkdir("dir/dir")
+os.symlink("file", "link")
+os.mkfifo("fifo")
+names = ["file", "dir", "dir/dir", "link", "fifo"]
+for name in names:
+    check(name)
+time.sleep(1.5)  # past the attribute caches
+for name in names:
+    check(name)
+
+def program(name, groups):  # None if the mount is not for other users
+    pid = os.fork()
+    if pid == 0:
+        os.setgroups(groups)
+        os.setgid(12345)
+        os.setuid(12345)
+        try:
+            create(name, 0o2755)
+        except PermissionError:
+            os._exit(1)
+        os._exit(0)
+    if os.waitpid(pid, 0)[1] == 0:
+        return bool(os.stat(name).st_mode & stat.S_ISGID)
+
+if root:
+    got = program("outsider", []), program("member", others)
+    if got not in ((False, True), (None, None)):
+        print("set-group-ID programs of an outsider and a member:", *got)
+PY
+)
+case "$got" in
+    "") pass "a set-group-ID folder passes on its group" ;;
+    skip*) skip "set-group-ID folder" "$got" ;;
+    *) fail "a set-group-ID folder passes on its group: $got" ;;
+esac
+
 # ---- statfs (probe) -------------------------------------------------------
 err=$(df -P "$MNT" 2>&1)
 if [ $? -eq 0 ] && echo "$err" | tail -1 | grep -qE '[0-9]'; then
