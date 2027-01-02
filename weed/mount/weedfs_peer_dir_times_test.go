@@ -359,6 +359,27 @@ func TestOwnChangeMovesPastTheStartOfTheMount(t *testing.T) {
 	}
 }
 
+// With a monotonic clock reading, a time after the clock was set back compares
+// as later than one it shows before.
+func TestDirectoryTimesCompareByTheWallClock(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	wfs.option.WritebackCache = true
+	check := func(what string, at time.Time) {
+		t.Helper()
+		if at.IsZero() || at != at.Round(0) {
+			t.Errorf("%s is %v, want a time without a monotonic reading", what, at)
+		}
+	}
+	wfs.touchDirForPeer(util.FullPath("/dir"), 0)
+	check("a peer's change", wfs.dirMtimeMap[dir])
+	clear(wfs.dirMtimeMap)
+	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+	check("an own change", wfs.dirMtimeMap[dir])
+	wfs.startDirTimes()
+	check("the start of the mount", wfs.dirTimesFrom)
+}
+
 // The process that takes a mount over serves it before its background tasks start.
 func TestDirectoryTimesStartWithTheTakeover(t *testing.T) {
 	wfs, _, dir := newDirTimesWFS(t)

@@ -772,6 +772,7 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	}
 	now := time.Now()
 	if wfs.option.NfsExport {
+		now = now.Round(0) // compared as shown, also when the clock was set back
 		// A peer's change can show a time from a clock ahead (touchDirForPeer).
 		// Kept past the save, for the next change to move past it as well.
 		if shown, ok := wfs.shownDirTime(inodes[0]); ok && !now.After(shown) {
@@ -954,7 +955,7 @@ func (wfs *WFS) startDirTimes() {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
 	if wfs.option.NfsExport && wfs.dirTimesFrom.IsZero() {
-		wfs.dirTimesFrom = time.Now()
+		wfs.dirTimesFrom = time.Now().Round(0)
 	}
 }
 
@@ -1042,7 +1043,7 @@ func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
 // the directory's times move, and the filer moves them for no such change. They
 // are not saved: every mount that exports the directory would write them.
 func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
-	now := time.Now()
+	now := time.Now().Round(0)
 	// The times to move past can be from the filer's clock, and that be ahead.
 	if at := time.Unix(0, tsNs); at.After(now) {
 		now = at
