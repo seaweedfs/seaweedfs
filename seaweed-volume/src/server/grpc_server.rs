@@ -19244,18 +19244,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Seed the shard-location cache so the scrub skips the master lookup.
-        // The explicit-gRPC-port form targets port 1, so remote reads fail fast
-        // with connection-refused instead of resolving to a live local port.
-        {
-            let store = service.state.store.read().unwrap();
-            let ecv = store.find_ec_volume(VolumeId(1)).unwrap();
-            ecv.merge_shard_locations(
-                (0u8..14)
-                    .map(|sid| (sid, vec!["127.0.0.1:255.1".to_string()]))
-                    .collect(),
-            );
-        }
+        // Port 1 as the explicit gRPC port, so remote reads fail fast with
+        // connection-refused instead of resolving to a live local port.
+        place_ec_shards(&service, |_| "127.0.0.1:255.1".to_string()).await;
 
         // All shards local: FULL is clean.
         let resp = scrub_ec_volume_1(&service, 2).await;
@@ -19286,6 +19277,68 @@ mod tests {
         assert!(resp.broken_shard_infos.iter().any(|s| s.shard_id == 0));
         assert!(resp.details.is_empty(), "{:?}", resp.details);
         assert_eq!(resp.total_files, 1);
+    }
+
+    /// Has `service` ask a master where the shards of its EC volumes are.
+    async fn place_ec_shards(service: &VolumeGrpcService, holder: impl Fn(u32) -> String) {
+        let holders = (0..14).map(|shard_id| {
+            let holder = holder(shard_id);
+            let (url, grpc_port) = holder.rsplit_once('.').unwrap();
+            master_pb::lookup_ec_volume_response::EcShardIdLocation {
+                shard_id,
+                locations: vec![master_pb::Location {
+                    url: url.to_string(),
+                    grpc_port: grpc_port.parse().unwrap(),
+                    ..Default::default()
+                }],
+            }
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+    }
+
+    /// A shard that has moved since the map was learned is not broken, and neither is
+    /// a needle whose delete only the holder of its first shard has recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_scrub_ec_volume_passes_over_moved_shards_and_deleted_needles() {
+        for deleted in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            {
+                let store = service.state.store.read().unwrap();
+                let (_, v) = store.find_volume(VolumeId(1)).unwrap();
+                let mut n = Needle {
+                    id: NeedleId(11),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).unwrap();
+                n.data = vec![7u8; 3 << 20]; // over several shards
+                n.data_size = n.data.len() as u32;
+                v.write_needle(&mut n, true, false).unwrap();
+            }
+            generate_and_mount_ec_1(&service, (1..14).collect()).await;
+            let (peer, _peer_tmp, _shutdown) =
+                serve_ec_1_shards_from_a_peer(&tmp, vec![0], deleted).await;
+            {
+                let mut store = service.state.store.write().unwrap();
+                store.unmount_volume(VolumeId(1)).unwrap();
+                let left = || vec!["127.0.0.1:255.1".to_string()];
+                store
+                    .find_ec_volume(VolumeId(1))
+                    .unwrap()
+                    .merge_shard_locations((0u8..14).map(|sid| (sid, left())).collect());
+            }
+            place_ec_shards(&service, |_| peer.clone()).await;
+
+            for mode in [2, 5] {
+                let resp = scrub_ec_volume_1(&service, mode).await;
+                let found = (&resp.broken_shard_infos, &resp.details);
+                assert!(
+                    found.0.is_empty() && found.1.is_empty(),
+                    "deleted {deleted}, mode {mode}: {found:?}"
+                );
+                assert_eq!(resp.total_files, 1);
+            }
+        }
     }
 
     async fn needle_status(
@@ -19411,6 +19464,10 @@ mod tests {
         generate_and_mount_ec_1(&service, here).await;
         let (peer, peer_tmp, shutdown) =
             serve_ec_1_shards_from_a_peer(&tmp, on_the_peer.clone(), false).await;
+        let holder = |id| match on_the_peer.contains(&id) {
+            true => peer.clone(),
+            false => "127.0.0.1:255.1".to_string(),
+        };
         {
             service
                 .state
@@ -19420,14 +19477,11 @@ mod tests {
                 .unmount_volume(VolumeId(1))
                 .unwrap();
             let store = service.state.store.read().unwrap();
-            let holder = |id| match on_the_peer.contains(&(id as u32)) {
-                true => vec![peer.clone()],
-                false => vec!["127.0.0.1:255.1".to_string()],
-            };
-            let locations = (0u8..14).map(|id| (id, holder(id))).collect();
+            let locations = (0u8..14).map(|id| (id, vec![holder(id.into())]));
             let volume = store.find_ec_volume(VolumeId(1)).unwrap();
-            volume.merge_shard_locations(locations);
+            volume.merge_shard_locations(locations.collect());
         }
+        place_ec_shards(&service, holder).await;
         (service, [tmp, peer_tmp], shutdown)
     }
 
@@ -20205,6 +20259,7 @@ mod tests {
             assert!(is_refused(&e), "without {lost:?}: {e}");
 
             if hanging == 1 {
+                place_ec_shards(&service, |_| "127.0.0.1:255.1".to_string()).await;
                 let (scrub, ()) = tokio::join!(scrub_ec_volume_1(&service, 5), async {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     drop(hangs);
@@ -21880,21 +21935,6 @@ mod tests {
             .into_inner()
     }
 
-    /// FULL/READS resolves shard locations up front, and with no master
-    /// configured that lookup fails and short-circuits the whole scrub with an
-    /// error of its own. Seed the cache so the needle walk actually runs and the
-    /// response reflects the volume rather than the missing master.
-    fn seed_all_shard_locations(service: &VolumeGrpcService, vid_raw: u32) {
-        let store = service.state.store.read().unwrap();
-        for ecv in store.find_all_ec_volumes(VolumeId(vid_raw)) {
-            ecv.merge_shard_locations(
-                (0u8..14)
-                    .map(|sid| (sid, vec!["127.0.0.1:255.1".to_string()]))
-                    .collect(),
-            );
-        }
-    }
-
     /// A disk the identity fence excluded is a disk the scrub did not read,
     /// and the mode 2|5 arm must say so. `merge_ec_runtimes` hands the
     /// exclusions back as `skipped`; the arm folds them into `errs`, which
@@ -21924,7 +21964,7 @@ mod tests {
             ..SplitDiskEcFixture::new(7050)
         }
         .build();
-        seed_all_shard_locations(&agreeing, 7050);
+        place_ec_shards(&agreeing, |_| "127.0.0.1:255.1".to_string()).await;
         {
             let store = agreeing.state.store.read().unwrap();
             let gens: Vec<i64> = store
@@ -21943,7 +21983,7 @@ mod tests {
             ..SplitDiskEcFixture::new(7051)
         }
         .build();
-        seed_all_shard_locations(&fenced, 7051);
+        place_ec_shards(&fenced, |_| "127.0.0.1:255.1".to_string()).await;
         {
             let store = fenced.state.store.read().unwrap();
             let gens: Vec<i64> = store
@@ -22340,7 +22380,7 @@ mod tests {
     #[tokio::test]
     async fn test_scrub_ec_volume_full_parity_checks_a_two_disk_all_local_volume() {
         let (service, tmp) = make_service_with_two_disk_complete_ec_volume(7060);
-        seed_all_shard_locations(&service, 7060);
+        place_ec_shards(&service, |_| "127.0.0.1:255.1".to_string()).await;
         let dir0 = tmp.path().join("data0").to_str().unwrap().to_string();
         let dir1 = tmp.path().join("data1").to_str().unwrap().to_string();
 
