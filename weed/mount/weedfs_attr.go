@@ -1034,9 +1034,10 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
 	// A rename made here is applied ahead of the events before it.
+	renamed := false
 	for _, rename := range wfs.movedDirs {
 		if rename.from == dirPath && rename.tsNs > tsNs {
-			dirPath, tsNs = rename.to, rename.tsNs
+			dirPath, tsNs, renamed = rename.to, rename.tsNs, true
 		}
 	}
 	inodes := wfs.inodeToPath.InodesOf(dirPath)
@@ -1056,11 +1057,12 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	for _, inode := range inodes {
 		wfs.setDirMtimeLocked(inode, now)
 	}
-	if len(inodes) > 0 {
+	if len(inodes) > 0 && !renamed {
 		return
 	}
 	// The kernel forgot the directory, or never asked for it. An NFS client can
-	// have its listing all the same.
+	// have its listing all the same. Or the rename is noted and its inode not
+	// moved yet: the new name can still be that of the directory it replaces.
 	if wfs.peerDirTimes == nil {
 		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
 	}

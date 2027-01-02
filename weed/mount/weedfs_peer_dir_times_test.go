@@ -392,3 +392,20 @@ func TestPeerChangeAfterAnotherFromAClockAhead(t *testing.T) {
 		}
 	}
 }
+
+// The late event comes between noteDirRename and MovePath, while the new name
+// is still that of the directory the rename replaces.
+func TestLatePeerChangeWhileItsDirectoryReplacesAnother(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	from, to := util.FullPath("/dir"), util.FullPath("/replaced")
+	wfs.inodeToPath.Lookup(to, 100, true, false, 0, true)
+	start := time.Now()
+	wfs.noteDirRename(from, to, start.UnixNano())
+	wfs.touchDirForPeer(from, start.UnixNano()-1)
+	wfs.movePeerDirTime(from, to)
+	wfs.inodeToPath.MovePath(from, to, dir)
+	if at, moved := wfs.dirMtimeOverlay(dir); !moved || at.Before(start) {
+		t.Fatalf("the renamed directory shows a change at %v, want one since %v", at, start)
+	}
+}
