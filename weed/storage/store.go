@@ -1110,10 +1110,16 @@ func (s *Store) DeleteVolumeNeedleAppendedBy(i needle.VolumeId, n *needle.Needle
 		if noWriteOrDelete {
 			return 0, fmt.Errorf("volume %d is read only", i)
 		}
+		var size Size
+		var err error
 		if appendedByNs > 0 {
-			return v.syncDeleteAppendedBy(n, appendedByNs, fsync)
+			size, err = v.syncDeleteAppendedBy(n, appendedByNs, fsync)
+		} else {
+			size, err = v.deleteNeedle2(n, fsync)
 		}
-		return v.deleteNeedle2(n, fsync)
+		if err == nil || !v.closed.Load() {
+			return size, err
+		}
 	}
 	return 0, fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
 }

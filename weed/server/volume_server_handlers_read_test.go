@@ -150,7 +150,16 @@ func newProxyTestHTTPServer(t *testing.T, handler http.Handler) *httptest.Server
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	// A gRPC client of an earlier test may redial this port, and net/http hands
+	// its HTTP/2 preface to the handler as a PRI request.
+	requestsOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PRI" {
+			w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: requestsOnly}}
 	server.Start()
 	t.Cleanup(server.Close)
 	return server
