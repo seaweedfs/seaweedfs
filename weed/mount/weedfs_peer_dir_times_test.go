@@ -411,6 +411,29 @@ func TestLatePeerChangeWhileItsDirectoryReplacesAnother(t *testing.T) {
 	}
 }
 
+// As above, when the renamed directory shows a time from a clock ahead already.
+func TestLatePeerChangeWhileARenameMovesATimeFromAClockAhead(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		wfs, _, dir := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		if forgotten {
+			wfs.Forget(dir, 1)
+		}
+		from, to := util.FullPath("/dir"), util.FullPath("/moved")
+		shown := time.Now().Add(time.Hour)
+		wfs.touchDirForPeer(from, shown.UnixNano())
+		renamedAt := time.Now().UnixNano()
+		wfs.noteDirRename(from, to, renamedAt)
+		wfs.touchDirForPeer(from, renamedAt-1)
+		wfs.movePeerDirTime(from, to)
+		wfs.inodeToPath.MovePath(from, to, dir)
+		inode := wfs.inodeToPath.Lookup(to, 100, true, false, dir, true)
+		if at, _ := wfs.dirMtimeOverlay(inode); !at.After(shown) {
+			t.Fatalf("forgotten %v: the renamed directory shows a change at %v, want it past %v", forgotten, at, shown)
+		}
+	}
+}
+
 // More directories changed than there is room for their times.
 func TestPeerChangesShowAfterTheirTimesAreDropped(t *testing.T) {
 	for _, forgotten := range []bool{false, true} {

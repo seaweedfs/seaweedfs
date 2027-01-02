@@ -1050,21 +1050,27 @@ func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
 	// A rename made here is applied ahead of the events before it.
-	renamed := false
+	names := []util.FullPath{dirPath}
 	for _, rename := range wfs.movedDirs {
 		if rename.from == dirPath && rename.tsNs > tsNs {
-			dirPath, tsNs, renamed = rename.to, rename.tsNs, true
+			dirPath, tsNs = rename.to, rename.tsNs
+			names = append(names, dirPath)
 		}
 	}
-	inodes := wfs.inodeToPath.InodesOf(dirPath)
-	// The time shown can be from a clock ahead of this change's.
+	renamed := len(names) > 1
+	// The time shown can be from a clock ahead of this change's. Until the
+	// rename has moved it, it is that of an earlier name.
 	shown := wfs.dirTimesFrom
-	if kept := wfs.peerDirTimes[dirPath]; kept.After(shown) {
-		shown = kept
-	}
-	for _, inode := range inodes {
-		if kept, _ := wfs.inodeMtimeOverlayLocked(inode); kept.After(shown) {
+	var inodes []uint64
+	for _, name := range names {
+		if kept := wfs.peerDirTimes[name]; kept.After(shown) {
 			shown = kept
+		}
+		inodes = wfs.inodeToPath.InodesOf(name)
+		for _, inode := range inodes {
+			if kept, _ := wfs.inodeMtimeOverlayLocked(inode); kept.After(shown) {
+				shown = kept
+			}
 		}
 	}
 	if !now.After(shown) {
