@@ -1091,8 +1091,20 @@ func (b *StorageBackend) readBytes(ctx context.Context, offset int64, p []byte) 
 	total := 0
 	buf := p
 	pos := offset
+	runs, _ := b.storage.(storage.RunReader)
 	for len(buf) > 0 {
 		lba := uint32(pos / bs)
+		if runs != nil && pos%bs == 0 && int64(len(buf)) >= 2*bs {
+			n, err := runs.ReadRun(ctx, lba, buf[:int64(len(buf))/bs*bs])
+			if err != nil {
+				return total, fmt.Errorf("durable: read from lba=%d: %w", lba, err)
+			}
+			if n > 0 {
+				done := int64(n) * bs
+				total, buf, pos = total+int(done), buf[done:], pos+done
+				continue
+			}
+		}
 		block, err := b.readStorageBlock(ctx, lba)
 		if err != nil {
 			return total, fmt.Errorf("durable: read lba=%d: %w", lba, err)

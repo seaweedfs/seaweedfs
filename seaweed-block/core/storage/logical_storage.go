@@ -11,6 +11,14 @@ type ContextReader interface {
 	ReadContext(context.Context, uint32) ([]byte, error)
 }
 
+// RunReader is an optional seam for a read of several blocks. ReadRun fills p,
+// which holds whole blocks from lba on, as far as one read of the local file
+// goes, and returns the number of blocks that it filled. 0 is not an error: the
+// first block has to be read alone.
+type RunReader interface {
+	ReadRun(ctx context.Context, lba uint32, p []byte) (int, error)
+}
+
 // LogicalStorage is the V3 persistence-seam contract. It separates the
 // "what data exists, what frontier is durable" question (storage) from
 // the "what does the engine decide" question (semantic core). The
