@@ -201,12 +201,16 @@ func (m *Manager) NamespaceExists(ctx context.Context, filerClient FilerClient, 
 // table, so it passes this gate first. It returns the creation time of the
 // namespace it checked, for WithNamespaceCreatedAt.
 func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) (time.Time, error) {
-	httpReq, err := newManagerRequest(ctx, "CreateTable", nil, identity)
+	return m.authorizeCreateTable(ctx, filerClient, "CreateTable", req, identity)
+}
+
+func (m *Manager) authorizeCreateTable(ctx context.Context, filerClient FilerClient, operation string, req *CreateTableRequest, identity string) (time.Time, error) {
+	httpReq, err := newManagerRequest(ctx, operation, nil, identity)
 	if err != nil {
 		return time.Time{}, err
 	}
 	recorder := httptest.NewRecorder()
-	target, authErr := m.handler.authorizeCreateTable(recorder, httpReq, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, req.AllowMissingNamespace)
+	target, authErr := m.handler.authorizeCreateTable(recorder, httpReq, filerClient, operation, req.TableBucketARN, req.Namespace, req.Name, req.Tags, req.AllowMissingNamespace)
 	if authErr == nil {
 		if err := m.handler.checkVectorNamespaceWrite(ctx, filerClient, target.bucketName, req.Namespace); err != nil {
 			return time.Time{}, err
@@ -231,7 +235,7 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 // request describes, without registering anything: that it may create the table
 // and read the files there. A catalog asks before it reads any of them.
 func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) error {
-	if _, err := m.AuthorizeCreateTable(ctx, filerClient, req, identity); err != nil {
+	if _, err := m.authorizeCreateTable(ctx, filerClient, "RegisterTable", req, identity); err != nil {
 		return err
 	}
 	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)

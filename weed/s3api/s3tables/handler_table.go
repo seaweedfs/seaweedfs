@@ -58,7 +58,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		return err
 	}
 
-	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
+	target, err := h.authorizeCreateTable(w, r, filerClient, "CreateTable", req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
 	if err != nil {
 		return err
 	}
@@ -355,7 +355,7 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 		return fmt.Errorf("metadataLocation is required")
 	}
 
-	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, nil, false)
+	target, err := h.authorizeCreateTable(w, r, filerClient, "RegisterTable", req.TableBucketARN, req.Namespace, req.Name, nil, false)
 	if err != nil {
 		return err
 	}
@@ -2683,8 +2683,9 @@ type createTableTarget struct {
 // may create a table in that namespace, writing the error response itself.
 // Deferred creates (Iceberg stage-create) write into the table bucket before any
 // table is registered, so they run this same gate first through
-// Manager.AuthorizeCreateTable.
-func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, tableBucketARN string, namespace []string, name string, requestTags map[string]string, allowMissingNamespace bool) (*createTableTarget, error) {
+// Manager.AuthorizeCreateTable. An operation other than CreateTable is granted by
+// CreateTable too, and a Deny may name either.
+func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, operation, tableBucketARN string, namespace []string, name string, requestTags map[string]string, allowMissingNamespace bool) (*createTableTarget, error) {
 	if tableBucketARN == "" {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "tableBucketARN is required")
 		return nil, fmt.Errorf("tableBucketARN is required")
@@ -2801,11 +2802,20 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
-	if !checkCreatePermission("CreateTable", accountID,
+	tableARN := h.generateTableARN(nsMetadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName)
+	allowed := checkCreatePermission("CreateTable", accountID,
 		nsMetadata.OwnerAccountID, namespacePolicy,
 		// A new table has no tags yet, aws:ResourceTag is the bucket's; see aws:RequestTag for the requested ones.
-		h.generateTableARN(nsMetadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName), bucketTags,
-		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, policyContext) {
+		tableARN, bucketTags,
+		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, policyContext)
+	if allowed && operation != "CreateTable" {
+		stated := *policyContext
+		stated.StatedDenyOnly = true
+		allowed = !deniedByPolicy(operation, accountID, namespacePolicy, bucketARN, &stated) &&
+			!deniedByPolicy(operation, accountID, bucketPolicy, bucketARN, &stated) &&
+			!deniedByPolicy(operation, accountID, bucketPolicy, tableARN, &stated)
+	}
+	if !allowed {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table in this namespace")
 		return nil, ErrAccessDenied
 	}
