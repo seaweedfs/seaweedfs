@@ -223,6 +223,8 @@ core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	conte
 core/frontend/durable/provider_projection_flight.go	DurableProvider.joinProjectionReader	time.After	1	per-call	NONE: no model row maps this file yet	one shutdown step: Close joins the capture admissions' projection read for at most projectionReaderCloseWait (5 s), then proceeds and logs a read still blocked on the replica adapter's lock
 core/frontend/durable/storage_adapter.go	StorageBackend.admitAfterAttachUnqueued	context.WithTimeout	1	per-call	NONE: not-a-safety-bound: This local helper budget does not establish any signed ordering or safety condition.	one RPC or request
 core/frontend/iscsi/initiator_port.go	initiatorPorts.take	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
+core/frontend/iscsi/portal.go	Portal.Serve	time.After	1	control-timer	NONE: no model row maps this file yet	the pause after an accept error
+core/frontend/iscsi/portal.go	Portal.login	SetDeadline	1	per-call	NONE: no model row maps this file yet	one login request and its answer
 core/frontend/iscsi/session.go	Session.collectWriteData	SetReadDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/frontend/memback/provider.go	Provider.Open	time.After	1	control-timer	NONE: no model row maps this file yet	open poll
 core/frontend/nbd/device_linux.go	Device.waitDone	time.After	1	per-call	NONE: no model row maps this file yet	one NBD device teardown wait

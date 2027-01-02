@@ -215,6 +215,13 @@ Before using it, check that `helm template` renders
 arguments, and after install that the generated blockvolume Deployments run
 with `--replication-ack=sync-quorum`.
 
+## Hosts That Attach Volumes Themselves
+
+A hypervisor that logs in to a volume over iSCSI needs an address that stays the
+same when the volume gets another primary. `blockmaster.iscsiPortalPort: 3259`
+opens [one for every volume](../../docs/operator-guide.md#iscsi-portal) on
+blockmaster's node. It requires `network.externalISCSI`.
+
 ## Stage 2 Multipath Baseline
 
 Stage 2 iSCSI ALUA/dm-multipath requires host prerequisites and is intentionally

@@ -4,6 +4,9 @@
 {{- if and .Values.network.externalISCSI (not .Values.chap.enabled) -}}
 {{- fail "network.externalISCSI=true requires chap.enabled=true so cross-node iSCSI is not published without CHAP credentials" -}}
 {{- end -}}
+{{- if and .Values.blockmaster.iscsiPortalPort (not .Values.network.externalISCSI) -}}
+{{- fail "blockmaster.iscsiPortalPort requires network.externalISCSI=true: without it the volumes take logins on loopback only, and the portal would send a host to itself" -}}
+{{- end -}}
 {{- if .Values.network.externalStatus -}}
 {{- fail "network.externalStatus=true is not supported: blockmaster runs with mutual TLS and an authenticated volume's status listener stays on loopback" -}}
 {{- end -}}
@@ -129,6 +132,9 @@ spec:
             - "--launcher-iscsi-chap-secret-name={{ .Values.chap.secretName }}"
             - "--launcher-iscsi-chap-username-key={{ .Values.chap.usernameKey }}"
             - "--launcher-iscsi-chap-secret-key={{ .Values.chap.secretKey }}"
+            {{- end }}
+            {{- with .Values.blockmaster.iscsiPortalPort }}
+            - "--iscsi-portal-listen=0.0.0.0:{{ . }}"
             {{- end }}
             {{- if .Values.network.externalNVMe }}
             - "--launcher-external-nvme"

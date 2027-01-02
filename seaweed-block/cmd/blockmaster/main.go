@@ -52,6 +52,7 @@ type flags struct {
 	launcherWALRecoveryTestDisableFlusher bool
 	launcherStateHostPath                 string
 	launcherReplicationAck                string
+	iscsiPortalListen                     string
 	launcherISCSIPortBase                 int
 	launcherNVMePortBase                  int
 	launcherNVMeMaxH2CDataLength          uint
@@ -128,6 +129,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.launcherWALRecoveryTestDisableFlusher, "launcher-durable-wal-recovery-test-disable-flusher", false, "test-only G15d render opt-in for blockvolume --durable-wal-recovery-test-disable-flusher; default false")
 	fs.StringVar(&f.launcherStateHostPath, "launcher-state-hostpath", "", "optional hostPath base mounted at the blockvolume durable root; empty keeps generated blockvolume state on throwaway emptyDir")
 	fs.StringVar(&f.launcherReplicationAck, "launcher-replication-ack", "best-effort", "G15d rendered blockvolume replication ACK profile: best-effort, sync-quorum, or sync-all")
+	fs.StringVar(&f.iscsiPortalListen, "iscsi-portal-listen", "", "one iSCSI address for every volume, for example 0.0.0.0:3259 (generated targets take 3260 and up): it answers each login with the address of the volume's current primary, so an initiator keeps this address through a failover; it asks for no secret, the volume's own target does; empty = off")
 	fs.IntVar(&f.launcherISCSIPortBase, "launcher-iscsi-port-base", 3260, "G15d iSCSI port base for generated blockvolume workloads")
 	fs.IntVar(&f.launcherNVMePortBase, "launcher-nvme-port-base", 4420, "G15d NVMe/TCP port base for generated blockvolume workloads")
 	fs.UintVar(&f.launcherNVMeMaxH2CDataLength, "launcher-nvme-max-h2c-data-length", 0, "G15d NVMe/TCP MaxH2CDataLength passed to generated blockvolume workloads. 0 preserves target default")
@@ -424,6 +426,16 @@ func run(f flags) int {
 			_ = h.Close(context.Background())
 			return 1
 		}
+	}
+
+	if f.iscsiPortalListen != "" {
+		portal, err := serveISCSIPortal(h, f.iscsiPortalListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster: --iscsi-portal-listen:", err)
+			_ = h.Close(context.Background())
+			return 1
+		}
+		defer portal.Close()
 	}
 
 	if f.printReadyLine {
