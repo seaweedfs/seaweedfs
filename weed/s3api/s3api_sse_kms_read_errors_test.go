@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -30,7 +31,7 @@ func TestSSEKMSReadWithAMissingKeyIsKMSKeyNotFound(t *testing.T) {
 	plaintext := make([]byte, 300)
 	_, err = rand.Read(plaintext)
 	require.NoError(t, err)
-	encReader, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(plaintext), key.KeyID, BuildEncryptionContext("b", "o", false), false)
+	encReader, sseKey, err := CreateSSEKMSEncryptedReaderWithBucketKey(context.Background(), bytes.NewReader(plaintext), key.KeyID, BuildEncryptionContext("b", "o", false), false)
 	require.NoError(t, err)
 	ciphertext, err := io.ReadAll(encReader)
 	require.NoError(t, err)

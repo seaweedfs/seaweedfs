@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pb::master_pb;
 use crate::storage::disk_queue::DiskQueue;
@@ -55,6 +55,10 @@ pub(crate) struct ShardLocationCache {
     /// rather than an atomic so the refresh can consume the mark in one critical
     /// section, and a mark raised meanwhile survives for the next refresh.
     stale: bool,
+    /// When a delete last got no answer from the master (Go's
+    /// `ShardLookupFailedTime`). The ones after it use the map as it is for a
+    /// while, and do not each wait.
+    lookup_failed_at: Option<Instant>,
 }
 
 /// Bytes read per positional read when seeding `deleted_needles` from `.ecj`.
@@ -1870,8 +1874,8 @@ impl EcVolume {
     /// Put a partial reply's holders ahead of the cached ones for each shard it
     /// places, keeping the cached addresses as fallback and every other shard
     /// and the refresh time alone. A partial is not the volume's map, but a read
-    /// can still go straight to a shard it names; the map stays marked so the
-    /// next read looks it up again.
+    /// can still go straight to a shard it names. The stale mark is left to the
+    /// caller: a delete asks about a map that no read has disproved.
     pub(crate) fn merge_partial_shard_locations(
         &self,
         locations: HashMap<ShardId, Vec<String>>,
@@ -1890,7 +1894,6 @@ impl EcVolume {
             }
             cache.locations.insert(shard_id, addrs);
         }
-        cache.stale = true;
         cache.locations.clone()
     }
 
@@ -1939,6 +1942,15 @@ impl EcVolume {
     /// of its locations.
     pub(crate) fn mark_shard_locations_stale(&self) {
         self.shard_locations.write().unwrap().stale = true;
+    }
+
+    pub(crate) fn note_delete_lookup_failed(&self) {
+        self.shard_locations.write().unwrap().lookup_failed_at = Some(Instant::now());
+    }
+
+    pub(crate) fn delete_lookup_failed_within(&self, window: Duration) -> bool {
+        let failed_at = self.shard_locations.read().unwrap().lookup_failed_at;
+        failed_at.is_some_and(|at| at.elapsed() <= window)
     }
 
     /// Drop one shard's cached locations and mark the map for a prompt
@@ -5896,8 +5908,8 @@ mod tests {
         assert!(!filled.contains_key(&3), "a partial reply's empty slot adds nothing");
         assert_eq!(vol.shard_locations_snapshot().1, stamped);
         assert!(
-            vol.claim_shard_locations_refresh(|stale| stale),
-            "the partial leaves the map marked for the next lookup"
+            !vol.claim_shard_locations_refresh(|stale| stale),
+            "the partial leaves the stale mark to its caller"
         );
     }
 

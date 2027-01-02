@@ -35,7 +35,6 @@ func init() {
 
 type TikvStore struct {
 	client          *txnkv.Client
-	onePC           bool
 	batchCommitSize int
 	keyPrefix       []byte
 }
@@ -58,7 +57,6 @@ func (store *TikvStore) Initialize(config util.Configuration, prefix string) err
 		bdc = defaultBatchCommitSize
 	}
 
-	store.onePC = config.GetBool(prefix + "enable_1pc")
 	store.batchCommitSize = bdc
 	store.keyPrefix = []byte(keyPrefix)
 	return store.initialize(ca, cert, key, verify_cn, pdAddrs)
@@ -133,6 +131,23 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return entry, fmt.Errorf("decode %s : %v", entry.FullPath, err)
 	}
 	return entry, nil
+}
+
+var _ filer.PrefetchingStore = (*TikvStore)(nil)
+
+// PrefetchEntries: the transaction's snapshot keeps the answers, as for get. TiKV is asked
+// once for each region the keys are in, at the same time.
+func (store *TikvStore) PrefetchEntries(ctx context.Context, paths []util.FullPath) error {
+	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
+	if !ok {
+		return nil
+	}
+	keys := make([][]byte, len(paths))
+	for i, path := range paths {
+		keys[i] = store.generateKey(path.DirAndName())
+	}
+	_, err := txn.BatchGet(ctx, keys)
+	return err
 }
 
 func (store *TikvStore) DeleteEntry(ctx context.Context, path util.FullPath) error {
@@ -375,14 +390,25 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 
 // Transaction Related APIs
 func (store *TikvStore) BeginTransaction(ctx context.Context) (context.Context, error) {
-	tx, err := store.client.Begin()
+	tx, err := store.begin()
 	if err != nil {
 		return ctx, err
 	}
-	if store.onePC {
-		tx.SetEnable1PC(store.onePC)
-	}
 	return context.WithValue(ctx, "tx", tx), nil
+}
+
+// begin starts a transaction. A commit is two writes to TiKV, one after the other. With
+// 1PC it is one if all keys are in one region. With async commit, the commit returns after
+// the first, and a reader that comes before the second finds out that it is committed.
+// A TiKV before 5.0 knows neither, and the client then commits in two steps.
+func (store *TikvStore) begin() (*txnkv.KVTxn, error) {
+	txn, err := store.client.Begin()
+	if err != nil {
+		return nil, err
+	}
+	txn.SetEnable1PC(true)
+	txn.SetEnableAsyncCommit(true)
+	return txn, nil
 }
 
 func (store *TikvStore) CommitTransaction(ctx context.Context) error {
@@ -473,12 +499,9 @@ func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
 	if tx, ok := ctx.Value("tx").(*txnkv.KVTxn); ok {
 		return &TxnWrapper{tx, true}, nil
 	}
-	txn, err := store.client.Begin()
+	txn, err := store.begin()
 	if err != nil {
 		return nil, err
-	}
-	if store.onePC {
-		txn.SetEnable1PC(store.onePC)
 	}
 	return &TxnWrapper{txn, false}, nil
 }

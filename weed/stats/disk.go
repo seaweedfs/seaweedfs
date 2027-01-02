@@ -303,6 +303,10 @@ func checkDiskIOLatency(state *diskState, disk *volume_server_pb.DiskStatus, che
 
 		state.isIOChecking = false
 
+		if isOutOfFiles(result.err) {
+			return
+		}
+
 		if result.err != nil {
 			degraded := state.observeLatencyLocked(
 				config.Timeout,
@@ -389,6 +393,17 @@ func isDiskFull(err error) bool {
 	// Windows has its own numbers: ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL
 	var errno syscall.Errno
 	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 39 || errno == 112)
+}
+
+// isOutOfFiles tells that the server or the machine has no open file left. The
+// probe did not get to the disk then, so it says nothing about it.
+func isOutOfFiles(err error) bool {
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+		return true
+	}
+	// ERROR_TOO_MANY_OPEN_FILES
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && errno == 4
 }
 
 func runIOProbe(dir string) error {

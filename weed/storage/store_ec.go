@@ -1304,7 +1304,15 @@ func (s *Store) cachedLookupEcShardLocations(ecVolume *erasure_coding.EcVolume) 
 	if fresh {
 		return nil
 	}
-	return s.lookupEcShardLocations(ecVolume, ecCtx)
+	if err = s.lookupEcShardLocations(ecVolume, ecCtx); err != nil {
+		// The lookup this mark was consumed for did not answer, and the refresh time
+		// is only advanced on success -- so without putting the mark back, a map a
+		// read had already disproved would be trusted for its full window again.
+		// Marking unconditionally is safe: where no mark was consumed the refresh
+		// time is stale anyway, and the next call looks up whatever the mark says.
+		markShardLocationsStale(ecVolume)
+	}
+	return err
 }
 
 // ecRelocateRetries lets a read try what another one has just learned about the
@@ -1324,19 +1332,26 @@ func (s *Store) relocateEcShards(ecVolume *erasure_coding.EcVolume, known map[er
 		return true
 	}
 	if startedAt := time.Now(); !ecVolume.ShardRelocateTime.After(failedAt) {
-		ecCtx := ecVolume.ECContext
-		if ecCtx == nil {
-			ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
-		}
-		ecVolume.ShardLocationsLock.Lock()
-		ecVolume.ShardLocationsStale = false
-		ecVolume.ShardLocationsLock.Unlock()
-		if err := s.lookupEcShardLocations(ecVolume, ecCtx); err != nil {
+		if err := s.refreshEcShardLocations(ecVolume); err != nil {
 			glog.V(0).Infof("locate moved shards of ec volume %d: %v", ecVolume.VolumeId, err)
+			markShardLocationsStale(ecVolume)
 		}
 		ecVolume.ShardRelocateTime = startedAt
 	}
 	return namesOtherEcHolders(ecVolume, known)
+}
+
+// refreshEcShardLocations asks the master where the shards are, however fresh
+// the cached map is.
+func (s *Store) refreshEcShardLocations(ecVolume *erasure_coding.EcVolume) error {
+	ecCtx := ecVolume.ECContext
+	if ecCtx == nil {
+		ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
+	}
+	ecVolume.ShardLocationsLock.Lock()
+	ecVolume.ShardLocationsStale = false
+	ecVolume.ShardLocationsLock.Unlock()
+	return s.lookupEcShardLocations(ecVolume, ecCtx)
 }
 
 func namesOtherEcHolders(ecVolume *erasure_coding.EcVolume, known map[erasure_coding.ShardId][]pb.ServerAddress) bool {
@@ -1356,6 +1371,8 @@ func namesOtherEcHolders(ecVolume *erasure_coding.EcVolume, known map[erasure_co
 // wait for the answer, and can go on without one.
 var ecShardLookupTimeout = 10 * time.Second
 
+// lookupEcShardLocations leaves the stale mark to its callers: a delete asks
+// about a map that no read has disproved, and reads go on trusting that one.
 func (s *Store) lookupEcShardLocations(ecVolume *erasure_coding.EcVolume, ecCtx *erasure_coding.ECContext) (err error) {
 	glog.V(3).Infof("lookup and cache ec volume %d locations", ecVolume.VolumeId)
 
@@ -1425,14 +1442,6 @@ func (s *Store) lookupEcShardLocations(ecVolume *erasure_coding.EcVolume, ecCtx 
 
 		return nil
 	})
-	if err != nil {
-		// The lookup this mark was consumed for did not answer, and the refresh time
-		// is only advanced on success -- so without putting the mark back, a map a
-		// read had already disproved would be trusted for its full window again.
-		// Marking unconditionally is safe: where no mark was consumed the refresh
-		// time is stale anyway, and the next call looks up whatever the mark says.
-		markShardLocationsStale(ecVolume)
-	}
 	return
 }
 

@@ -2,6 +2,8 @@ package s3tables
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -271,5 +273,74 @@ func TestReadManifestRebuiltEntryPreservesV1BlockSizeDefault(t *testing.T) {
 	const want = int64(64 * 1024 * 1024)
 	if got != want {
 		t.Fatalf("block_size_in_bytes = %v, want %d", got, want)
+	}
+}
+
+func TestVisitFilesListsWhatReadManifestReturns(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	spec := iceberg.NewPartitionSpec()
+	for _, tc := range []struct {
+		name     string
+		version  int
+		content  iceberg.ManifestContent
+		contents []iceberg.ManifestEntryContent
+	}{
+		{"v1", 1, iceberg.ManifestContentData, []iceberg.ManifestEntryContent{iceberg.EntryContentData, iceberg.EntryContentData, iceberg.EntryContentData}},
+		{"v2", 2, iceberg.ManifestContentData, []iceberg.ManifestEntryContent{iceberg.EntryContentData, iceberg.EntryContentData, iceberg.EntryContentData}},
+		{"v2 deletes", 2, iceberg.ManifestContentDeletes, []iceberg.ManifestEntryContent{iceberg.EntryContentPosDeletes, iceberg.EntryContentEqDeletes, iceberg.EntryContentPosDeletes}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			writer, err := iceberg.NewManifestWriter(tc.version, &buf, spec, schema, 2, iceberg.WithManifestWriterContent(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []ManifestFileInfo
+			for i, write := range []struct {
+				status iceberg.ManifestEntryStatus
+				add    func(iceberg.ManifestEntry) error
+			}{
+				{iceberg.EntryStatusADDED, writer.Add},
+				{iceberg.EntryStatusEXISTING, writer.Existing},
+				{iceberg.EntryStatusDELETED, writer.Delete},
+			} {
+				file := ManifestFileInfo{Status: write.status, Content: tc.contents[i], Path: fmt.Sprintf("s3://bucket/ns/t/data/%d.parquet", i), Size: int64(1000 + i)}
+				builder, err := iceberg.NewDataFileBuilder(spec, file.Content, file.Path, iceberg.ParquetFile, nil, nil, nil, 1, file.Size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if file.Content == iceberg.EntryContentEqDeletes {
+					builder.EqualityFieldIDs([]int{1})
+				}
+				snapshotID, sequence := int64(1), int64(1)
+				if err := write.add(iceberg.NewManifestEntry(write.status, &snapshotID, &sequence, &sequence, builder.Build())); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, file)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			mf := iceberg.NewManifestBuilder(tc.version, "m.avro", int64(buf.Len()), 0, 2).Content(tc.content).Build()
+
+			var visited, read []ManifestFileInfo
+			if err := new(ManifestReader).VisitFiles(mf, buf.Bytes(), func(file ManifestFileInfo) { visited = append(visited, file) }); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := ReadManifest(mf, buf.Bytes(), false, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				file := entry.DataFile()
+				read = append(read, ManifestFileInfo{entry.Status(), file.ContentType(), file.FilePath(), file.FileSizeBytes()})
+			}
+			if !slices.Equal(visited, want) {
+				t.Errorf("VisitFiles: got %+v, want %+v", visited, want)
+			}
+			if !slices.Equal(read, want) {
+				t.Errorf("ReadManifest: got %+v, want %+v", read, want)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package repl_util
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -53,12 +54,12 @@ func TestDecryptContentLoadsTheKey(t *testing.T) {
 	encrypted := encryptedWith(t, kek)
 	fs := startWithoutKeys(t, hex.EncodeToString(kek))
 
-	plain, err := DecryptContent(fs, []byte("{}"), &filer_pb.Entry{Content: []byte("{}")})
+	plain, err := DecryptContent(context.Background(), fs, []byte("{}"), &filer_pb.Entry{Content: []byte("{}")})
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(plain))
 	require.False(t, s3_sse.GetSSES3KeyManager().IsConfigured())
 
-	plain, err = DecryptContent(fs, encrypted.Content, encrypted)
+	plain, err = DecryptContent(context.Background(), fs, encrypted.Content, encrypted)
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(plain))
 }
@@ -76,7 +77,7 @@ func TestDecryptContentUnwrapsTheStoredKey(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(s3_sse.SSES3KEKPassphraseEnv, "legacy-passphrase")
 			fs := startWithoutKeys(t, stored)
-			plain, err := DecryptContent(fs, encrypted.Content, encrypted)
+			plain, err := DecryptContent(context.Background(), fs, encrypted.Content, encrypted)
 			require.NoError(t, err)
 			require.Equal(t, "{}", string(plain))
 			require.Equal(t, stored, string(fs.Get(s3_sse.SSES3KEKDirectory, s3_sse.SSES3KEKFileName).Content))
@@ -109,10 +110,10 @@ func TestDecryptContentRetriesTheKMS(t *testing.T) {
 	// Nor does it need the SSE-S3 key, which cannot be read here.
 	fs := startWithoutKeys(t, "")
 	t.Setenv("WEED_S3_SSE_KEK", "no key")
-	_, err := DecryptContent(fs, upload.ciphertext, entry)
+	_, err := DecryptContent(context.Background(), fs, upload.ciphertext, entry)
 	require.Error(t, err)
 	down = false
-	plain, err := DecryptContent(fs, upload.ciphertext, entry)
+	plain, err := DecryptContent(context.Background(), fs, upload.ciphertext, entry)
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(plain))
 }

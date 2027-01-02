@@ -161,6 +161,11 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 		if old, replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry, existing, existingKnown); err != nil {
 			return err
 		}
+		if old == nil && IsUpdateOnly(txCtx) {
+			if old, err = fsw.findUpdated(findCtx, entry); err != nil {
+				return err
+			}
+		}
 		if err = fsw.putInodeRow(txCtx, entry, old); err != nil {
 			return err
 		}
@@ -176,6 +181,20 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 		fsw.dropInodeRow(ctx, old)
 	}
 	return nil
+}
+
+// findUpdated returns what the store has for entry, of which an update, or a create over
+// a file, found nothing stored. One that is gone fails with ErrNotFound, also on a store
+// that cannot tell: its inode row can lead to the new name by now and has to stay, and
+// its chunks can belong to that.
+func (fsw *FilerStoreWrapper) findUpdated(ctx context.Context, entry *Entry) (*Entry, error) {
+	if !entry.IsDirectory() {
+		return nil, filer_pb.ErrNotFound
+	}
+	if !entry.Indexed {
+		return nil, nil
+	}
+	return fsw.getActualStore(entry.FullPath).FindEntry(ctx, entry.FullPath) // an update does not read a directory
 }
 
 // saveHardLink saves the shared record of entry, whose name joins the file's
@@ -738,17 +757,14 @@ func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId H
 			return nil
 		}
 		fsw.RollbackTransaction(txCtx)
-		if !errors.Is(err, ErrTransactionConflict) || attempt == linkRecordAttempts {
+		if !errors.Is(err, ErrTransactionConflict) || attempt == ConflictAttempts {
 			return err
 		}
-		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, linkRecordAttempts, err)
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, ConflictAttempts, err)
+		fsw.contendedLinks.note(hardLinkId)
+		WaitAfterConflict(attempt)
 	}
 }
-
-// linkRecordAttempts bounds how often a change of a hard link's record runs
-// its transaction while the store refuses the commit.
-const linkRecordAttempts = 5
 
 // dropLink takes the name at p off its file's hard link once the store no
 // longer holds the name: deleted, or replaced by a write of another file.

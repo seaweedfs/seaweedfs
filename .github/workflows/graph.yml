@@ -9,7 +9,7 @@ name: Graph
 # A release created with the default GITHUB_TOKEN does not trigger this
 # workflow; dispatch it with the tag in that case.
 #
-# The graph is not committed: graph.json is ~150 MiB, above GitHub's 100 MiB
+# The graph is not committed: graph.json is over 500 MiB, above GitHub's 100 MiB
 # file limit.
 
 on:
@@ -38,6 +38,8 @@ env:
   # Never call an LLM, even if a runner image ships an API key or the claude
   # CLI: cluster-only auto-detects a labeling backend otherwise.
   GRAPHIFY_BACKEND: "none"
+  # The default is 512 MiB, which the graph has passed.
+  GRAPHIFY_MAX_GRAPH_BYTES: "2GB"
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:

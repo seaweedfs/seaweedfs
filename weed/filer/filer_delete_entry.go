@@ -401,10 +401,6 @@ func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
 		!f.IsUnderRemoteMount(entry.FullPath)
 }
 
-// deleteAttempts bounds how often a file's delete runs its transaction while
-// the store refuses the commit for a concurrent write to the file.
-const deleteAttempts = 5
-
 // deleteFileInTransaction reads the file at read's path again and deletes it
 // in one store transaction, run again while the store refuses the commit, and
 // returns the entry that transaction deleted: the one whose chunks the caller
@@ -450,11 +446,12 @@ func (f *Filer) deleteFileInTransaction(ctx context.Context, read *Entry, should
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return nil, filer_pb.ErrNotFound
 		}
-		if !errors.Is(err, ErrTransactionConflict) || attempt == deleteAttempts {
+		if !errors.Is(err, ErrTransactionConflict) || attempt == ConflictAttempts {
 			return nil, fmt.Errorf("delete file %s: %w", p, err)
 		}
-		glog.V(1).InfofCtx(ctx, "delete %s: running it again (%d of %d) after a concurrent write: %v", p, attempt+1, deleteAttempts, err)
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		glog.V(1).InfofCtx(ctx, "delete %s: running it again (%d of %d) after a concurrent write: %v", p, attempt+1, ConflictAttempts, err)
+		f.NoteLinkConflict(read.HardLinkId)
+		WaitAfterConflict(attempt)
 	}
 }
 

@@ -1291,6 +1291,22 @@ func chmod(existing uint32, mode uint32) uint32 {
 	return existing&^07777 | mode&07777
 }
 
+// inheritGroup passes on what a directory with the set-group-ID bit gives to a new
+// entry in it: its group, and the bit to a directory. The kernel leaves that to a
+// FUSE file system. A program of a caller outside that group does not run as it.
+func inheritGroup(dir, entry *filer_pb.Entry) {
+	if dir.GetAttributes().GetFileMode()&0o2000 == 0 {
+		return
+	}
+	attr := entry.Attributes
+	if entry.IsDirectory {
+		attr.FileMode |= 0o2000
+	} else if attr.FileMode&0o2010 == 0o2010 && attr.Uid != 0 && !inGroup(attr.Uid, attr.Gid, dir.Attributes.Gid) {
+		attr.FileMode &^= 0o2000
+	}
+	attr.Gid = dir.Attributes.Gid
+}
+
 const ownerWrite = 0o200
 const groupWrite = 0o020
 const otherWrite = 0o002

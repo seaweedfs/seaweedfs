@@ -119,6 +119,24 @@ var errEcShardMissing = fmt.Errorf("ec shard missing")
 
 func (s *Store) doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume *erasure_coding.EcVolume, needleId types.NeedleId) error {
 
+	// Reads find a shard that moved, or make up for it. The delete has to reach
+	// its holder of today: the former one takes it too while it has other shards.
+	ecCtx := ecVolume.ECContext
+	if ecCtx == nil {
+		ecCtx = erasure_coding.NewDefaultECContext(ecVolume.Collection, ecVolume.VolumeId)
+	}
+	ecVolume.ShardLocationsLock.RLock()
+	ask := time.Since(ecVolume.ShardLookupFailedTime) > ecShardLookupTimeout
+	ecVolume.ShardLocationsLock.RUnlock()
+	if ask {
+		if err := s.lookupEcShardLocations(ecVolume, ecCtx); err != nil {
+			glog.V(0).Infof("locate ec volume %d for a delete, using cached locations: %v", ecVolume.VolumeId, err)
+			ecVolume.ShardLocationsLock.Lock()
+			ecVolume.ShardLookupFailedTime = time.Now()
+			ecVolume.ShardLocationsLock.Unlock()
+		}
+	}
+
 	_, _, intervals, err := ecVolume.LocateEcShardNeedle(needleId, ecVolume.Version)
 	if err != nil {
 		return err

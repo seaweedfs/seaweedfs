@@ -2594,7 +2594,7 @@ func checkMultipartKMSKey(bucket, object string, config *MultipartEncryptionConf
 	if err != nil {
 		return s3err.ErrInvalidRequest
 	}
-	dataKey, err := generateKMSDataKey(config.KMSKeyID, encryptionContext)
+	dataKey, err := generateKMSDataKey(context.Background(), config.KMSKeyID, encryptionContext)
 	if err != nil {
 		glog.V(2).Infof("createMultipartUpload: KMS key %q can't encrypt: %v", config.KMSKeyID, err)
 		return MapKMSErrorToS3Error(err)

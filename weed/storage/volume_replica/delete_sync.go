@@ -21,29 +21,14 @@ import (
 // one. It returns how many it deleted and the replicas that are safe to vacuum:
 // all of them, or when one did not take its deletes, only that one, since the
 // others hold the proof.
-// Replicas with the same write and delete counts are taken to agree.
 func SyncMissedDeletes(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, servers []pb.ServerAddress) (deleted int, safe []pb.ServerAddress, err error) {
 	if len(servers) < 2 {
 		return deleted, servers, nil
 	}
 	locations := make([]wdclient.Location, len(servers))
-	sameCounts := true
-	var first ReplicaStatus
 	for i, server := range servers {
 		locations[i] = wdclient.Location{Url: string(server)}
-		status := GetReplicaStatus(ctx, grpcDialOption, vid, locations[i])
-		if status.Error != nil {
-			return deleted, nil, fmt.Errorf("volume %d: replica status %s: %w", vid, server, status.Error)
-		}
-		if i == 0 {
-			first = status
-		}
-		sameCounts = sameCounts && status.FileCount == first.FileCount && status.FileDeletedCount == first.FileDeletedCount
 	}
-	if sameCounts {
-		return deleted, servers, nil
-	}
-
 	views, err := compareReplicaIndexes(ctx, grpcDialOption, vid, collection, locations)
 	if err != nil {
 		return deleted, nil, err

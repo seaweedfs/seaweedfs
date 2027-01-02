@@ -173,7 +173,7 @@ func (fs *FilerServer) checkRenameTarget(target util.FullPath, isDirectory bool)
 // What is done with the held context does not take the locks again. Several
 // files are taken in the order of their ids.
 func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hardLinkIds ...[]byte) (held context.Context, unlock func(), err error) {
-	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
+	fs.linkLockOnce.Do(fs.makeLinkLocks)
 	var unlocks []func()
 	unlock = func() {
 		for _, release := range slices.Backward(unlocks) {
@@ -188,7 +188,7 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 			continue
 		}
 		id := string(hardLinkId)
-		lock, lockErr := fs.waitForLinkLock(wait, intention, id)
+		lock, lockErr := waitForLock(wait, fs.linkLockTable, intention, id)
 		if lockErr != nil {
 			unlock()
 			if ctx.Err() == nil {
@@ -207,19 +207,23 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 	return ctx, unlock, nil
 }
 
-// waitForLinkLock queues for this filer's lock of a hard-linked file until ctx
+func (fs *FilerServer) makeLinkLocks() {
+	fs.linkLockTable, fs.linkQueues = util.NewLockTable[string](), util.NewLockTable[util.FullPath]()
+}
+
+// waitForLock queues for this filer's lock of a hard-linked file until ctx
 // ends: its holder may be waiting for another filer, and the caller holds paths.
-func (fs *FilerServer) waitForLinkLock(ctx context.Context, intention, id string) (*util.ActiveLock, error) {
-	if lock, acquired := fs.linkLockTable.TryAcquireLock(intention, id, util.ExclusiveLock); acquired {
+func waitForLock[K comparable](ctx context.Context, locks *util.LockTable[K], intention string, key K) (*util.ActiveLock, error) {
+	if lock, acquired := locks.TryAcquireLock(intention, key, util.ExclusiveLock); acquired {
 		return lock, nil
 	}
 	acquired := make(chan *util.ActiveLock, 1)
-	go func() { acquired <- fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock) }()
+	go func() { acquired <- locks.AcquireLock(intention, key, util.ExclusiveLock) }()
 	select {
 	case lock := <-acquired:
 		return lock, nil
 	case <-ctx.Done():
-		go func() { fs.linkLockTable.ReleaseLock(id, <-acquired) }()
+		go func() { locks.ReleaseLock(key, <-acquired) }()
 		return nil, ctx.Err()
 	}
 }
@@ -520,7 +524,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, oldPath, req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, oldPath, newParent.Child(req.NewName), req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err == nil {
 			oldEntry, err = fs.fileToMove(ctx, oldEntry)
@@ -697,7 +701,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var shown *renameResponseSender
 	// Without the client's signature, so that it is sent the events of a rename
 	// that fails: it may have missed some of the responses.
-	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, newParent.Child(req.NewName), nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err == nil {
@@ -856,12 +860,14 @@ type renameEffects struct {
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename. The signatures are for the
 // events of a rename that fails (endFailedRename).
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath, newPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
 			return nil, err
 		}
+		newDir, _ := newPath.DirAndName()
+		fs.filer.PrefetchEntries(txCtx, oldPath, newPath, util.FullPath(newDir)) // each is looked up
 		effects := &renameEffects{}
 		retryable, err := attempt(txCtx, effects)
 		if err != nil {
@@ -1956,8 +1962,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if keepOldRemote {
 			deleteCtx = filer.WithKeepRemoteObject(deleteCtx)
 		}
-		if !entry.IsDirectory() && !fs.filer.RefusesConflictingCommits(ctx, oldPath) {
-			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry) // fileToMove has just read it
+		refuses := fs.filer.RefusesConflictingCommits(ctx, oldPath)
+		if !refuses && !entry.IsDirectory() || refuses && len(entry.HardLinkId) == 0 && fs.filer.TransactionCovers(ctx, oldPath) {
+			// fileToMove has just read it, or this transaction has, and is refused if
+			// another writer changes it.
+			deleteCtx = filer.WithKnownEntry(deleteCtx, sourceEntry)
 		}
 		if deleteErr := fs.deleteMovedName(deleteCtx, oldPath, signatures, func() error { return moveFolderSubEntries(true) }); deleteErr != nil {
 			return deleteErr
