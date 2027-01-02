@@ -10,6 +10,7 @@ on:
       - 'weed/server/filer_grpc_server_sub_meta.go'
       - 'weed/server/master_grpc_server.go'
       - 'weed/command/filer_backup.go'
+      - '!weed/**/*_test.go'
       - 'test/metadata_subscribe/**'
       - '.github/workflows/metadata-subscribe-tests.yml'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'weed/server/filer_grpc_server_sub_meta.go'
       - 'weed/server/master_grpc_server.go'
       - 'weed/command/filer_backup.go'
+      - '!weed/**/*_test.go'
       - 'test/metadata_subscribe/**'
       - '.github/workflows/metadata-subscribe-tests.yml'
 

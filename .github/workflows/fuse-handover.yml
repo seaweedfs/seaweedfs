@@ -6,6 +6,7 @@ on:
       - 'weed/command/mount*.go'
       - 'weed/mount/**'
       - 'weed/pb/mount_handover_pb/**'
+      - '!weed/**/*_test.go'
       - 'test/fuse_handover/**'
       - '.github/workflows/fuse-handover.yml'
       - '.github/actions/fix-fusermount-setuid/**'
@@ -15,6 +16,7 @@ on:
       - 'weed/command/mount*.go'
       - 'weed/mount/**'
       - 'weed/pb/mount_handover_pb/**'
+      - '!weed/**/*_test.go'
       - 'test/fuse_handover/**'
       - '.github/actions/fix-fusermount-setuid/**'
 
