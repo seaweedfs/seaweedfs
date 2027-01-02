@@ -1323,8 +1323,22 @@ func initializeGrpcPortsOnIP(bindIp string, listenOnLocalhost bool) map[int]bool
 
 // miniOptionsFilePath returns the path of the mini.options file under the
 // first -dir folder.
-func miniOptionsFilePath(dataFolder string) string {
-	return filepath.Join(util.ResolvePath(util.StringSplit(dataFolder, ",")[0]), "mini.options")
+func miniOptionsFilePath(dataFolders string) string {
+	return miniDataPath(dataFolders, "mini.options")
+}
+
+// miniDataPath returns the path of name under the first -dir folder.
+func miniDataPath(dataFolders, name string) string {
+	return filepath.Join(util.ResolvePath(util.StringSplit(dataFolders, ",")[0]), name)
+}
+
+// warnIfOldMiniDataPath tells about a folder of an earlier version, which
+// joined name to the whole -dir list.
+func warnIfOldMiniDataPath(dataFolders, name string) {
+	path := miniDataPath(dataFolders, name)
+	if old := filepath.Join(dataFolders, name); old != path && util.FolderExists(old) {
+		glog.Warningf("the %s files in %s are not used: stop mini and move them to %s", name, old, path)
+	}
 }
 
 // loadMiniConfigurationFile reads the mini.options file and returns parsed options
@@ -2166,7 +2180,8 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	// Create data directory if specified
 	if *miniAdminOptions.dataDir == "" {
 		// Use a subdirectory in the main data folder
-		*miniAdminOptions.dataDir = filepath.Join(*miniDataFolders, "admin")
+		*miniAdminOptions.dataDir = miniDataPath(*miniDataFolders, "admin")
+		warnIfOldMiniDataPath(*miniDataFolders, "admin")
 	}
 
 	// Normalize URL prefix the same way `weed admin` does.
@@ -2227,7 +2242,8 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	}
 
 	// Start consolidated worker runtime (both standard and plugin runtimes)
-	workerDir := filepath.Join(*miniDataFolders, "worker")
+	workerDir := miniDataPath(*miniDataFolders, "worker")
+	warnIfOldMiniDataPath(*miniDataFolders, "worker")
 	if err := os.MkdirAll(workerDir, 0755); err != nil {
 		glog.Fatalf("Failed to create unified worker directory: %v", err)
 	}
