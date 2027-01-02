@@ -11,7 +11,8 @@ in and builds the module.
 Why DKMS: an out-of-tree `.ko` must match the running kernel's vermagic. DKMS
 ships the module *source* and rebuilds it on install and on every kernel
 upgrade. An install or upgrade of the package builds it for every installed kernel
-that has headers, and fails only if the build for the running kernel does.
+that has headers. If the build for the running kernel fails, the deb install fails;
+rpm only prints a warning and returns 0.
 
 ## Layout
 
