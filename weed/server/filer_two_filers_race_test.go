@@ -731,11 +731,11 @@ func runTwoFilerRaces(t *testing.T, newStore func(t *testing.T) filer.FilerStore
 	}
 }
 
-// On a store that refuses conflicting commits the delete of a file reads it
-// again in the transaction that deletes it. What another filer made of the
-// file since the delete first read it is what the delete goes by: its lock
-// mark and its modification time, and its chunks are the ones deleted; a file
-// renamed away is not found, and the chunks its new name reads stay.
+// On a store that refuses conflicting commits the delete of a file reads it in
+// the transaction that deletes it. Another filer writes the file in between, and
+// the delete runs again. What that filer made of the file is what it goes by then:
+// its lock mark and its modification time, and its chunks are the ones deleted; a
+// file renamed away is not found, and the chunks its new name reads stay.
 func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 	const moved = "/ckpt/run/moved"
 	put := func(change func(*filer.Entry)) func(*testing.T, *FilerServer, *versionedTxnStore) {
@@ -758,27 +758,21 @@ func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name      string
-		nth       int32 // the lookup of the file by a after which b writes
-		write     func(*testing.T, *FilerServer, *versionedTxnStore)
-		refused   bool
-		stays     string   // what is stored afterwards, if anything
-		deleted   []string // the chunks a deletes
-		conflicts int32    // commits of a's the store refused
+		name    string
+		write   func(*testing.T, *FilerServer, *versionedTxnStore)
+		refused bool
+		stays   string   // what is stored afterwards, if anything
+		deleted []string // the chunks a deletes
 	}{
-		{"marked for a lock after the delete read it", 1, marked, true, layoutPath, nil, 0},
-		{"marked for a lock after the transaction read it", 2, marked, true, layoutPath, nil, 1},
-		{"modified past the cutoff after the delete read it", 1, modified, false, layoutPath, nil, 0},
-		{"modified past the cutoff after the transaction read it", 2, modified, false, layoutPath, nil, 1},
-		{"replaced after the delete read it", 1, replaced, false, "", []string{otherChunk}, 0},
-		{"replaced after the transaction read it", 2, replaced, false, "", []string{otherChunk}, 1},
-		{"renamed after the delete read it", 1, renamed, false, moved, nil, 0},
-		{"renamed after the transaction read it", 2, renamed, false, moved, nil, 1},
+		{"marked for a lock", marked, true, layoutPath, nil},
+		{"modified past the cutoff", modified, false, layoutPath, nil},
+		{"replaced", replaced, false, "", []string{otherChunk}},
+		{"renamed", renamed, false, moved, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b, store, _ := twoFilersOnOneStore(t)
 			store.entries[layoutPath] = layoutEntry("1", storedChunk)
-			meanwhile(store, layoutPath, tc.nth, func() { tc.write(t, b, store) })
+			meanwhile(store, layoutPath, 1, func() { tc.write(t, b, store) })
 
 			resp, err := a.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{
 				Directory: "/ckpt/run", Name: "layout", IsDeleteData: true,
@@ -798,8 +792,8 @@ func TestDeleteGoesByTheFileItsTransactionReads(t *testing.T) {
 				}
 			}
 			checkDeletions(t, a.filer, tc.deleted...)
-			if conflicts := store.conflicts.Load(); conflicts != tc.conflicts {
-				t.Fatalf("%d commits refused, want %d", conflicts, tc.conflicts)
+			if conflicts := store.conflicts.Load(); conflicts != 1 {
+				t.Fatalf("%d commits refused, want 1", conflicts)
 			}
 		})
 	}

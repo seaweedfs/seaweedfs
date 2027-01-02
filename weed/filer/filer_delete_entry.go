@@ -266,6 +266,26 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	ctx = f.syncWriteContext(ctx, p)
 
 	entry, known := ctx.Value(knownEntryKey{}).(*Entry)
+	// The transaction that has found a file goes on to delete it.
+	var begun context.Context
+	defer func() {
+		if begun != nil {
+			f.RollbackTransaction(begun)
+		}
+	}()
+	if !known && children == nil && f.deletesFilesInTransaction(ctx, p) {
+		if begun, err = f.BeginTransaction(ctx); err != nil {
+			return err
+		}
+		entry, err = f.FindEntry(begun, p)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrTransactionConflict) {
+			return err
+		}
+		if known = err == nil; !known || entry.IsDirectory() || entry.Remote != nil || len(entry.HardLinkId) > 0 {
+			f.RollbackTransaction(begun)
+			begun = nil
+		}
+	}
 	if !known {
 		if entry, err = f.FindEntryForOverwrite(ctx, p); err != nil {
 			return err
@@ -321,7 +341,9 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if children == nil && f.deletesInTransaction(ctx, entry) {
 		// the chunks deleted below are those of the entry the delete's own
 		// transaction read and removed, not of the one read above
-		if entry, err = f.deleteFileInTransaction(ctx, entry, shouldDeleteChunks, isFromOtherCluster, signatures, notModifiedAfter); err != nil || entry == nil {
+		goOn := begun
+		begun = nil // deleteFileInTransaction ends it
+		if entry, err = f.deleteFileInTransaction(ctx, goOn, entry, shouldDeleteChunks, isFromOtherCluster, signatures, notModifiedAfter); err != nil || entry == nil {
 			return err
 		}
 	} else {
@@ -381,12 +403,15 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 // remote object or under a remote mount keeps its path: a remote delete cannot
 // be rolled back.
 func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
-	if entry.IsDirectory() || entry.Remote != nil || ctx.Value(storeTransactionKey{}) != nil {
-		return false
-	}
+	return !entry.IsDirectory() && entry.Remote == nil && f.deletesFilesInTransaction(ctx, entry.FullPath)
+}
+
+// deletesFilesInTransaction is deletesInTransaction for a file at p that has no
+// remote object.
+func (f *Filer) deletesFilesInTransaction(ctx context.Context, p util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return ok && fsw.refusesConflictingCommits(ctx, entry.FullPath) && fsw.transactionCovers(entry.FullPath) &&
-		!f.IsUnderRemoteMount(entry.FullPath)
+	return ok && ctx.Value(storeTransactionKey{}) == nil && fsw.refusesConflictingCommits(ctx, p) && fsw.transactionCovers(p) &&
+		!f.IsUnderRemoteMount(p)
 }
 
 // deleteFileInTransaction reads the file at read's path again and deletes it
@@ -394,19 +419,23 @@ func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
 // returns the entry that transaction deleted: the one whose chunks the caller
 // may delete. Another filer may have renamed, replaced or deleted the file
 // since read; a file gone by then is filer_pb.ErrNotFound. A nil entry without
-// an error means the file was modified after notModifiedAfter and stays.
-func (f *Filer) deleteFileInTransaction(ctx context.Context, read *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) (deleted *Entry, err error) {
+// an error means the file was modified after notModifiedAfter and stays. The
+// first run goes on with begun, unless that is nil: the transaction that the
+// caller has read the file in.
+func (f *Filer) deleteFileInTransaction(ctx, begun context.Context, read *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) (deleted *Entry, err error) {
 	p := read.FullPath
 	if len(read.HardLinkId) > 0 {
 		defer f.Store.(*FilerStoreWrapper).holdLinkRecord(read.HardLinkId)()
 	}
 	for attempt := 1; ; attempt++ {
-		txCtx, beginErr := f.BeginTransaction(ctx)
-		if beginErr != nil {
-			return nil, fmt.Errorf("delete file %s: %w", p, beginErr)
+		txCtx := begun
+		if deleted, err = read, nil; attempt > 1 || begun == nil {
+			if txCtx, err = f.BeginTransaction(ctx); err != nil {
+				return nil, fmt.Errorf("delete file %s: %w", p, err)
+			}
+			deleted, err = f.Store.FindEntry(txCtx, p)
 		}
 		var refusal error
-		deleted, err = f.Store.FindEntry(txCtx, p)
 		if err == nil {
 			if !isFromOtherCluster {
 				refusal = CheckLockMark(ctx, deleted, nil)
