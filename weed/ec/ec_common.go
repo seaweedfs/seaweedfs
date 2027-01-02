@@ -934,7 +934,7 @@ func applyCompletedMoves(ecNodes []*EcNode, moves []ecbalancer.Move, diskType ty
 		vid := needle.VolumeId(m.VolumeID)
 		shardId := erasure_coding.ShardId(m.ShardID)
 		if src := byID[m.SourceNode]; src != nil {
-			removeEcShard(src, vid, shardId)
+			removeEcShard(src, vid, shardId, diskType)
 		}
 		if m.Phase == "dedup" {
 			continue
@@ -957,12 +957,16 @@ func ecNodeHasShard(ecNode *EcNode, vid needle.VolumeId, shardId erasure_coding.
 }
 
 // removeEcShard drops the shard from the node model, including the per-disk
-// bookkeeping of the disk that reported it.
-func removeEcShard(en *EcNode, vid needle.VolumeId, shardId erasure_coding.ShardId) {
-	for _, diskInfo := range en.Info.DiskInfos {
+// bookkeeping of the disk that reported it. The free slots of the node are those
+// of diskType, so a shard on a disk of another type frees none.
+func removeEcShard(en *EcNode, vid needle.VolumeId, shardId erasure_coding.ShardId, diskType types.DiskType) {
+	for diskTypeKey, diskInfo := range en.Info.DiskInfos {
 		for _, eci := range diskInfo.EcShardInfos {
 			if needle.VolumeId(eci.Id) != vid || !erasure_coding.ShardBits(eci.EcIndexBits).Has(shardId) {
 				continue
+			}
+			if diskTypeKey != string(diskType) {
+				en.FreeEcSlot--
 			}
 			if d := en.Disks[eci.DiskId]; d != nil {
 				if si := d.EcShards[vid]; si != nil {

@@ -447,6 +447,19 @@ func TestEcBalanceSendsNothingBackToFullHdd(t *testing.T) {
 	}
 }
 
+// A replan replays the moves already made. One off the ssd frees no hdd slot.
+func TestReplayedMoveOffTheSsdFreesNoHddSlot(t *testing.T) {
+	nodes, _ := CollectEcVolumeServersByDc(ssdSourceTopology(), "", types.HardDriveType)
+	applyCompletedMoves(nodes, []ecbalancer.Move{{VolumeID: 1, ShardID: 0, Collection: "c1",
+		SourceNode: "src:8080", SourceDisk: 1, TargetNode: "dst1:8080", Phase: "within_rack"}}, types.HardDriveType)
+	for _, en := range nodes {
+		want := map[string]int{"src:8080": 0, "dst1:8080": 4, "dst2:8080": 5}[en.Info.Id]
+		if en.FreeEcSlot != want {
+			t.Errorf("%s has %d free slots, want %d", en.Info.Id, en.FreeEcSlot, want)
+		}
+	}
+}
+
 // TestEcBalanceNoReceivingTargetFails surfaces the refusal when every
 // destination that could take a shard has rejected a copy, rather than
 // reporting success for a plan that moved nothing.
