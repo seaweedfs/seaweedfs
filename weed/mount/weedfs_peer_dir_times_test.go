@@ -316,3 +316,43 @@ func TestRootTimesTellChangesWithinASecondApart(t *testing.T) {
 		t.Fatalf("the root shows mtime %d.%09d, then %d.%09d", first.Mtime, first.Mtimensec, second.Mtime, second.Mtimensec)
 	}
 }
+
+// A file added while no mount ran, or just before, has no event here. An NFS
+// client that has the listing from before must still find other times.
+func TestDirectoryTimesAreNotFromBeforeTheMountStarted(t *testing.T) {
+	wfs, fake, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	started := time.Now()
+	wfs.dirTimesFrom = started
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, started) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want the start at %d", attr.Mtime, attr.Ctime, started.Unix())
+	}
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Mode = dir, fuse.FATTR_MODE, 0o700
+	if status := wfs.SetAttr(nil, in, &fuse.AttrOut{}); status != fuse.OK {
+		t.Fatalf("chmod: %v", status)
+	}
+	if stored, _ := storedDir(fake); stored.Attributes.Mtime != 100 {
+		t.Fatalf("the chmod saved mtime %d, want the 100 of the last change", stored.Attributes.Mtime)
+	}
+	if attr := dirAttr(t, wfs, dir); time.Unix(int64(attr.Ctime), int64(attr.Ctimensec)).Before(started) {
+		t.Fatalf("after the chmod the directory shows ctime %d", attr.Ctime)
+	}
+
+	before := dirAttr(t, wfs, dir)
+	deliverInDir(t, wfs, peerSignature, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)})
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, time.Unix(int64(before.Ctime), int64(before.Ctimensec)+1)) {
+		t.Fatalf("the directory shows mtime %d ctime %d after another client's change", attr.Mtime, attr.Ctime)
+	}
+}
+
+func TestOwnChangeMovesPastTheStartOfTheMount(t *testing.T) {
+	wfs, _, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	wfs.dirTimesFrom = time.Now().Add(time.Hour) // the clock was set back since
+	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, wfs.dirTimesFrom.Add(1)) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want it past %d", attr.Mtime, attr.Ctime, wfs.dirTimesFrom.Unix())
+	}
+}

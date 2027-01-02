@@ -774,7 +774,7 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	if wfs.option.NfsExport {
 		// A peer's change can show a time from a clock ahead (touchDirForPeer).
 		// Kept past the save, for the next change to move past it as well.
-		if shown, ok := wfs.dirMtimeOverlay(inodes[0]); ok && !now.After(shown) {
+		if shown, ok := wfs.shownDirTime(inodes[0]); ok && !now.After(shown) {
 			now = shown.Add(time.Nanosecond)
 			wfs.setDirMtime(inodes[0], now)
 		}
@@ -937,6 +937,16 @@ func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 	return t, ok
 }
 
+// shownDirTime is dirMtimeOverlay, and no earlier than dirTimesFrom. That one is
+// no change of the directory, so it is not for what gets saved.
+func (wfs *WFS) shownDirTime(inode uint64) (t time.Time, ok bool) {
+	t, ok = wfs.dirMtimeOverlay(inode)
+	if wfs.dirTimesFrom.After(t) {
+		return wfs.dirTimesFrom, true
+	}
+	return t, ok
+}
+
 // inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of
 // the several a directory can have.
 func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
@@ -1082,7 +1092,7 @@ func (wfs *WFS) movePeerDirTimeLocked(from, to util.FullPath) {
 // for directories that had recent child mutations, unless the attributes
 // record a change at that time or later (changedBefore).
 func (wfs *WFS) applyInMemoryDirMtime(out *fuse.Attr, inode uint64) {
-	t, ok := wfs.dirMtimeOverlay(inode)
+	t, ok := wfs.shownDirTime(inode)
 	// out.Ctime is the entry's ctime, or its mtime when it has none
 	if !ok || !t.After(time.Unix(int64(out.Ctime), int64(out.Ctimensec))) {
 		return

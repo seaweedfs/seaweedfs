@@ -285,6 +285,10 @@ type WFS struct {
 	// movedDirs are the latest renames of directories applied here ahead of
 	// the log, oldest first (noteDirRename). Under dirMtimeMu.
 	movedDirs []dirRename
+	// dirTimesFrom is the earliest time a directory shows with -nfsExport, when
+	// this mount began to follow changes; zero without. NFS clients can have a
+	// listing from before a change that no mount was there to note.
+	dirTimesFrom time.Time
 
 	// dirTimes saves the new times of changed directories to the filer in the
 	// background; nil for a WFS not made by NewSeaweedFileSystem.
@@ -708,6 +712,9 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		go wfs.loopRenewPosixLeases()
 	}
 
+	if wfs.option.NfsExport {
+		wfs.dirTimesFrom = time.Now()
+	}
 	// Before the first read that the subscription keeps current.
 	followStart, skipped := wfs.metadataFollowStart()
 	if err := wfs.PrepareBackgroundTasks(); err != nil {
