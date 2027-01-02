@@ -492,6 +492,15 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 	if location != nil {
 		glog.V(0).Infof("In dir %s (disk ID %d) adds volume:%v collection:%s replicaPlacement:%v ttl:%v",
 			location.Directory, diskId, vid, collection, replicaPlacement, ttl)
+		dataBase := VolumeFileName(location.Directory, collection, int(vid))
+		indexBase := VolumeFileName(location.IdxDirectory, collection, int(vid))
+		hadFiles := false
+		for _, base := range []string{dataBase, indexBase} {
+			for _, ext := range []string{".dat", ".idx", ".vif"} {
+				_, statErr := os.Lstat(base + ext) // a link whose disk is away counts as well
+				hadFiles = hadFiles || !os.IsNotExist(statErr)
+			}
+		}
 		if volume, err := NewVolume(location.Directory, location.IdxDirectory, collection, vid, needleMapKind, replicaPlacement, ttl, preallocate, ver, memoryMapMaxSizeMb, ldbTimeout); err == nil {
 			volume.diskId = diskId // Set the disk ID
 			location.SetVolume(vid, volume)
@@ -511,6 +520,10 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			return nil
 		} else {
 			location.checkReadOnly(true)
+			if !hadFiles {
+				// the master goes on with another id, so nobody would use them again
+				return errors.Join(err, removeVolumeFiles(dataBase, false), removeVolumeFiles(indexBase, false))
+			}
 			return err
 		}
 	}
