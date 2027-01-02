@@ -87,3 +87,27 @@ func TestWithS3InternalAdminAuth_ReplacesInheritedToken(t *testing.T) {
 		t.Fatalf("parent metadata was modified: %v", got)
 	}
 }
+
+// Anybody can have the master list an address as an S3 server.
+func TestWithListedS3AdminAuth_TokenIsForTheListedServer(t *testing.T) {
+	const k = "propagation-test-signing-key"
+	util.GetViper().Set("jwt.filer_signing.key", k)
+	defer util.GetViper().Set("jwt.filer_signing.key", "")
+	util.GetViper().Set("jwt.filer_signing.expires_after_seconds", 60)
+
+	ctx, ttl := WithListedS3AdminAuth(context.Background())
+	if ttl != 60*time.Second {
+		t.Fatalf("expected 60s TTL, got %v", ttl)
+	}
+	check := func(address string) error {
+		md, _ := metadata.FromOutgoingContext(security.SignForPeer(ctx, address))
+		return security.CheckGrpcAdminToken(metadata.NewIncomingContext(context.Background(), md), security.SigningKey(k))
+	}
+	security.ServePeerAddress("this-s3:18333")
+	if err := check("this-s3:18333"); err != nil {
+		t.Fatalf("the listed server refuses the token: %v", err)
+	}
+	if check("rogue:18333") == nil {
+		t.Fatal("the token sent to another server is accepted here")
+	}
+}

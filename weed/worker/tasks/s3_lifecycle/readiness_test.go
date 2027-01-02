@@ -80,6 +80,7 @@ func serveGrpc(t *testing.T, register func(*grpc.Server)) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	security.ServePeerAddress(lis.Addr().String())
 	s := grpc.NewServer()
 	register(s)
 	go s.Serve(lis)
