@@ -247,7 +247,7 @@ func TestCatchUpMetadataNeedsSameContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.incoming.Extended = map[string][]byte{"Content-Type": []byte("changed")}
-			if _, holds := catchUpMetadata(tt.existing, tt.incoming, time.Unix(1000, 0)); holds {
+			if _, holds := catchUpMetadata(tt.existing, tt.incoming, 0, time.Unix(1000, 0)); holds {
 				t.Fatal("the destination does not hold the incoming content")
 			}
 		})
@@ -264,7 +264,7 @@ func TestCatchUpMetadataWormStamp(t *testing.T) {
 		existing.WormEnforcedAtTsNs = tt.existing
 		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 2000)
 		incoming.WormEnforcedAtTsNs = tt.incoming
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds {
 			t.Fatalf("%+v: the destination holds the content", tt)
 		}
@@ -288,7 +288,7 @@ func TestCatchUpMetadataKeepsStorageRuleTtl(t *testing.T) {
 		existing.Attributes.TtlSec = tt.existing
 		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 3000)
 		incoming.Attributes.TtlSec = tt.incoming
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds || updated == nil {
 			t.Fatalf("%+v: the later retention must be taken", tt)
 		}
@@ -449,7 +449,7 @@ func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
 		if tt.incoming != "" {
 			incoming.Extended[filer_pb.ExtLockRequiredKey] = []byte(tt.incoming)
 		}
-		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 		if !holds || updated == nil {
 			t.Fatalf("%+v: the later retention must be taken", tt)
 		}
@@ -467,14 +467,14 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
 	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 2000)
 	incoming.Attributes.Mime = "text/plain"
-	updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds := catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated != nil {
 		t.Fatalf("the copy must be left as it is: holds %v updated %v", holds, updated)
 	}
 
 	// it still takes a stronger lock, keeping its marker and other metadata
 	incoming.Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
-	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds = catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated == nil || string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn {
 		t.Fatalf("the copy must take the legal hold: holds %v updated %v", holds, updated)
 	}
@@ -486,7 +486,7 @@ func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
 	// and a copy without a marker does not take the source's
 	delete(existing.Extended, filer.ExtRemoteRenameSourceKey)
 	incoming.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
-	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	updated, holds = catchUpMetadata(existing, incoming, 0, time.Unix(1000, 0))
 	if !holds || updated == nil {
 		t.Fatal("the new content type must be taken")
 	}

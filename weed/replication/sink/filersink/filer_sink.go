@@ -422,7 +422,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			// a name of another file on the target is decided below: an update would change all its names
 			sameFile := fs.sameLink(resp.Entry, entry)
 			if checkSourceVersion && sameFile {
-				updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
+				updated, holdsContent = catchUpMetadata(resp.Entry, entry, fs.ttlSec, time.Now())
 				if holdsContent && updated != nil {
 					// a replayed event can be older than what the destination
 					// already took: write the source's current version
@@ -456,7 +456,7 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						// other live content is decided on the replayed event, as
 						// before; the live version's own event brings it, and the
 						// copy of the event's content takes the event's lock meanwhile
-						if u, h := catchUpMetadata(base, current, time.Now()); h && fs.sameLink(resp.Entry, current) {
+						if u, h := catchUpMetadata(base, current, fs.ttlSec, time.Now()); h && fs.sameLink(resp.Entry, current) {
 							if u == nil && base != resp.Entry {
 								u = base
 							}
@@ -1552,7 +1552,7 @@ func sameInlineContent(a, b *filer_pb.Entry) bool {
 // all of that already. The object lock is the exception: the copy keeps the
 // stronger lock of the two (keepStrongerObjectLock), and its WORM stamp is
 // never cleared or moved back.
-func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated *filer_pb.Entry, holdsContent bool) {
+func catchUpMetadata(existing, incoming *filer_pb.Entry, sinkTtlSec int32, now time.Time) (updated *filer_pb.Entry, holdsContent bool) {
 	if existing == nil || existing.IsDirectory != incoming.IsDirectory {
 		return nil, false
 	}
@@ -1584,12 +1584,16 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 	// TTL ends when it did.
 	_, isS3Expiry := existing.GetExtended()[s3_constants.SeaweedFSExpiresS3]
 	_, isS3ExpiryOnSource := incoming.GetExtended()[s3_constants.SeaweedFSExpiresS3]
-	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && ttlSec > 0 && incoming.Attributes != nil && (!isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec) {
-		if updated.Extended == nil {
-			updated.Extended = make(map[string][]byte)
+	if ttlSec := existing.GetAttributes().GetTtlSec(); isS3Expiry && ttlSec > 0 && incoming.Attributes != nil {
+		if isS3ExpiryOnSource && sinkTtlSec <= 0 {
+			updated.Attributes.TtlSec = incoming.Attributes.TtlSec // the data stays until the name goes
+		} else if !isS3ExpiryOnSource || ttlSec != incoming.Attributes.TtlSec {
+			if updated.Extended == nil {
+				updated.Extended = make(map[string][]byte)
+			}
+			updated.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
+			updated.Attributes.TtlSec = int32(max(int64(ttlSec)+existing.Attributes.Mtime-incoming.Attributes.Mtime, 1))
 		}
-		updated.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
-		updated.Attributes.TtlSec = int32(max(int64(ttlSec)+existing.Attributes.Mtime-incoming.Attributes.Mtime, 1))
 	}
 	// the lock-required mark guards the destination's own writers: a catch-up neither drops nor adds it
 	if mark, found := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; found {

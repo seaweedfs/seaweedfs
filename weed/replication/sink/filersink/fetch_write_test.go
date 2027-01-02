@@ -3454,6 +3454,19 @@ func TestNameAndDataExpireTogether(t *testing.T) {
 			require.InDelta(t, now+600, got.Attributes.Mtime+int64(got.Attributes.TtlSec), 5)
 		}
 	})
+	t.Run("S3 object gets a longer ttl on the source", func(t *testing.T) {
+		now := time.Now().Unix()
+		file := sourceFile("f", now-500, now-500, "ab")
+		file.Attributes.Crtime, file.Attributes.TtlSec = now-3000, 600
+		file.Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("e"), s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		longer := proto.Clone(file).(*filer_pb.Entry)
+		longer.Attributes.Mtime, longer.Attributes.Ctime, longer.Attributes.TtlSec = now, now, 900
+		target, fs := newMoveCluster(t, liveAt(longer))
+		target.put("/dst", copyOf(file))
+		require.NoError(t, fs.CreateEntry("/dst/f", longer, nil))
+		require.Equal(t, now, target.at("/dst/f").Attributes.Mtime)
+		require.Equal(t, int32(900), target.at("/dst/f").Attributes.TtlSec)
+	})
 	t.Run("the ttl is taken away", func(t *testing.T) {
 		file := sourceFile("f", 100, 100, "ab")
 		file.Attributes.Crtime, file.Attributes.TtlSec = time.Now().Unix(), 5000
