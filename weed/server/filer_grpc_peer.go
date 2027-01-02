@@ -1,7 +1,9 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -27,6 +29,31 @@ func (fs *FilerServer) peerSigningKey() (key security.SigningKey) {
 		key, _ = fs.grpcScopeVerificationKeys()
 	}
 	return key
+}
+
+// filerKeys returns the keys of which a filer of this cluster has at least one,
+// also while they are replaced.
+func (fs *FilerServer) filerKeys() (keys []security.SigningKey) {
+	if fs.filerGuard == nil {
+		return nil
+	}
+	key, previous := fs.grpcScopeVerificationKeys()
+	sharedKey, previousSharedKey := fs.filerGuard.VerificationKeys(true)
+	for _, k := range []security.SigningKey{key, previous, sharedKey, previousSharedKey} {
+		if len(k) > 0 && !slices.ContainsFunc(keys, func(known security.SigningKey) bool { return bytes.Equal(known, k) }) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// peerProofKeys has peers prove that they have one of the filerKeys where every
+// call has to have a token.
+func (fs *FilerServer) peerProofKeys() []security.SigningKey {
+	if settings := fs.grpcScopeSettings.Load(); settings == nil || !settings.requireToken {
+		return nil
+	}
+	return fs.filerKeys()
 }
 
 // peerSubscriptionContext prefers the shared key for metadata subscriptions:
