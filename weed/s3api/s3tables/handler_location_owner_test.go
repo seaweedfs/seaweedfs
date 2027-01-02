@@ -520,6 +520,46 @@ func TestALiveStageHoldsItsLocation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, "%+v", resp)
 }
 
+// putLiveStage writes a live stage-create marker the way the catalog does,
+// under the namespace's key as it is spelled on disk.
+func putLiveStage(t *testing.T, fs *s3tablestest.MemFiler, namespaceKey, table, location string) {
+	t.Helper()
+	content, err := json.Marshal(map[string]string{"location": renameLocation(location), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	require.NoError(t, err)
+	stagedDir := path.Join(GetTableBucketPath(renameTestBucket), StagedTablesDirName)
+	fs.Put(GetTableBucketPath(renameTestBucket), StagedTablesDirName, nil)
+	fs.Put(stagedDir, namespaceKey, nil)
+	fs.Put(path.Join(stagedDir, namespaceKey), table, nil)
+	_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: path.Join(stagedDir, namespaceKey, table), Entry: &filer_pb.Entry{Name: "s.json", Content: content}})
+	require.NoError(t, err)
+}
+
+// A stage holds the location it was given and nothing at the path of its name:
+// when that name is the directory another table keeps its files in, the table
+// can still be updated and dropped.
+func TestAStageNamedAfterAnotherTablesDirectoryHoldsNothingThere(t *testing.T) {
+	fs, m := renamedAcrossNamespaces(t)
+	putLiveStage(t, fs, "ns", "t", "ns/t-fresh")
+	require.True(t, RootClaimed(mustRoots(t, fs), "", path.Join(GetNamespacePath(renameTestBucket, "ns"), "t-fresh")), "the stage is live")
+
+	require.NoError(t, updateTableAt(context.Background(), t, m, fs, "ns2", renameLocation("ns/t/metadata/v4.metadata.json")))
+	requireOK(t, m, fs, "DeleteTable", &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns2"}, Name: "t"})
+}
+
+// A stage gives its location up only to the staged commit of the record it was
+// made for: not to another name, another namespace, or a plain request.
+func TestAStagedCommitTakesOnlyItsOwnStagesLocation(t *testing.T) {
+	fs, _ := startRenameManager(t)
+	putLiveStage(t, fs, "a%1Fb", "u", "a.b/u-fresh")
+	root := GetTablePath(renameTestBucket, "a.b", "u-fresh")
+	staged := WithTableStagedAt(context.Background(), time.Now())
+
+	assert.NoError(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "u"), root))
+	assert.ErrorIs(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "v"), root), ErrLocationInUse)
+	assert.ErrorIs(t, checkLocationUnclaimed(staged, fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "ns", "u"), root), ErrLocationInUse)
+	assert.ErrorIs(t, checkLocationUnclaimed(context.Background(), fs.Client, renameTestBucket, GetTablePath(renameTestBucket, "a.b", "u"), root), ErrLocationInUse)
+}
+
 // An update may not move a table's root: its older snapshots keep naming files
 // under the root it has, which a move would leave to no record. A table then
 // registered over that root would load them, and its drop would purge them.

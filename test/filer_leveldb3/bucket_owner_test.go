@@ -483,13 +483,20 @@ func TestMasterAssignsOwners(t *testing.T) {
 	require.Equal(t, buckets-2, sum(owned()))
 }
 
-// Two groups have a bucket of the same name, and owners of their own.
+// Two groups have a bucket of the same name, from before names were unique, and
+// owners of their own.
 func TestBucketOwnersOfFilerGroups(t *testing.T) {
 	c := startFilers(t, "leveldb3", 4, "east", "east", "west", "west")
 	groups := []string{"east", "west"}
 	filers := map[string][]*filerNode{"east": c.filers[:2], "west": c.filers[2:]}
 	for _, group := range groups {
-		require.NoError(t, c.only(filers[group][0]).tryPut("/buckets/one/name", []byte(group)))
+		require.Eventually(t, func() bool {
+			if c.only(filers[group][0]).tryPut("/buckets/one/name", []byte(group)) == nil {
+				return true
+			}
+			c.shell("lock\ns3.bucket.names -release=one -apply\nunlock")
+			return false
+		}, time.Minute, time.Millisecond, "a filer may claim the name in between")
 	}
 	own := func(group string, n *filerNode) string {
 		return c.shell("s3.bucket.filer -bucket=one -filer="+n.address, "-filerGroup="+group)

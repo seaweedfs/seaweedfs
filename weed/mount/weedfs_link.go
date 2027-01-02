@@ -321,6 +321,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	} else {
 		wfs.outputPbEntry(out, sourceInode, request.Entry)
 	}
+	// The file's locks go by its link id from now on.
+	wfs.followLockedFiles(oldEntryPath)
 
 	return fuse.OK
 }

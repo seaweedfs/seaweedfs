@@ -2,6 +2,7 @@ package dailyrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -473,6 +474,23 @@ func TestFilerListFunc_VersionedExpansionExplicitNullIsLatestWhenPointerMissing(
 		return nil
 	}))
 	assert.Equal(t, 2, count)
+}
+
+type failingLookupFiler struct{ *fakeFiler }
+
+func (failingLookupFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest, ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return nil, errors.New("filer is gone")
+}
+
+func TestFilerListFunc_FailedNullVersionLookupFailsTheWalk(t *testing.T) {
+	client := failingLookupFiler{&fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v1")},
+		"/buckets/bkt/foo" + s3_constants.VersionsFolder: {
+			fileWithExt("v_v1", time.Now(), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+		},
+	}}}
+	err := FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(*bootstrap.Entry) error { return nil })
+	assert.ErrorContains(t, err, "filer is gone")
 }
 
 func TestFilerListFunc_VersionedExpansionExplicitNullBeatsNewerSiblingWhenPointerMissing(t *testing.T) {

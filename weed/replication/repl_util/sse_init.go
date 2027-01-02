@@ -10,10 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-var (
-	sseInitMu      sync.Mutex
-	sseInitialized bool
-)
+var sseInitMu sync.Mutex
 
 // InitializeSSEForReplication sets up SSE-S3 and SSE-KMS decryption so that
 // replication sinks can transparently decrypt encrypted objects.
@@ -23,17 +20,18 @@ var (
 // SSE-C cannot be decrypted (customer key not available) and will error at
 // decryption time.
 //
-// Safe to call multiple times; only the first successful initialization takes
-// effect. Failed attempts do not prevent future retries.
-func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
+// Safe to call multiple times; a key or a KMS that is there already, such as
+// that of an S3 gateway in the same process, is kept. Failed attempts do not
+// prevent future retries, and a failed SSE-S3 key does not keep the KMS away.
+func InitializeSSEForReplication(filerSource filer_pb.FilerClient) (err error) {
 	sseInitMu.Lock()
 	defer sseInitMu.Unlock()
-	if sseInitialized {
-		return nil
-	}
 
 	// Initialize SSE-S3 key manager from filer
-	if err := s3_sse.GetSSES3KeyManager().InitializeWithFiler(filerSource); err != nil {
+	if km := s3_sse.GetSSES3KeyManager(); !km.IsConfigured() {
+		err = km.InitializeForReading(filerSource)
+	}
+	if kms.GetGlobalKMS() != nil {
 		return err
 	}
 
@@ -42,12 +40,10 @@ func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	// replication commands don't load directly. Support loading from
 	// security.toml [kms] section or WEED_KMS_* environment variables.
 	loader := kms.NewConfigLoader(util.GetViper())
-	if err := loader.LoadConfigurations(); err != nil {
-		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", err)
-	} else {
+	if kmsErr := loader.LoadConfigurations(); kmsErr != nil {
+		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", kmsErr)
+	} else if kms.GetGlobalKMS() != nil {
 		glog.V(0).Infof("KMS initialized for replication")
 	}
-
-	sseInitialized = true
-	return nil
+	return err
 }

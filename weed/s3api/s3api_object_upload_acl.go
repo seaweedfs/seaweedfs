@@ -20,6 +20,7 @@ type putObjectACLContextKey struct{}
 
 type putObjectACLMetadata struct {
 	extended         map[string][]byte
+	grants           []*s3.Grant
 	canned           string
 	preserveMountACL bool
 }
@@ -296,10 +297,16 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 	if code = AssembleEntryWithAcp(entry, owner, grants); code != s3err.ErrNone {
 		return r, code
 	}
-	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned,
+	prepared := putObjectACLMetadata{extended: entry.Extended, grants: grants, canned: canned,
 		preserveMountACL: canned == "" && !custom && !metadata.aclsDisabled(),
 	}
 	return r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, prepared)), s3err.ErrNone
+}
+
+// uploadGrants returns the grants that attachPutObjectACL put on r.
+func uploadGrants(r *http.Request) []*s3.Grant {
+	metadata, _ := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata)
+	return metadata.grants
 }
 
 // applyPutObjectACL adds prevalidated ownership and grants before CreateEntry.

@@ -63,7 +63,7 @@ func TestProviderUserIsNotTheLocalUserOfItsName(t *testing.T) {
 		// What an OIDC provider is named does not make it an LDAP one.
 		byNamedLDAP := signSession(t, manager.GetSTSService(), roleArn, "Staff", func(claims *sts.STSSessionClaims) {
 			claims.WithIdentityProvider("ldap", "alice", issuer).
-				WithParentUser(sts.ComputeParentUser("alice", issuer)).WithRequestContext(map[string]interface{}{"sub": "alice"})
+				WithParentUser(sts.ComputeParentUser("alice", issuer)).WithRequestContext(map[string]interface{}{"sub": "alice", "ldap:username": "alice"})
 		})
 		signers["oidc named ldap"] = func(r *http.Request) { signWithSession(t, r, byNamedLDAP) }
 		for name, session := range map[string]STSCredentials{"oidc": byOIDC, "ldap": byLDAP} {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient/exclusive_locks"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -63,7 +65,7 @@ This makes the lock/unlock optional, similar to what golang code usually does.
 */
 
 const (
-	LockDuration = 10 * time.Second
+	LockDuration = exclusive_locks.LeaseDuration
 )
 
 type AdminLock struct {
@@ -152,6 +154,13 @@ func (ms *MasterServer) LeaseAdminToken(ctx context.Context, req *master_pb.Leas
 		}
 		// refuse since still locked
 		return resp, fmt.Errorf("already locked by %v: %v", lastClient, lastMessage)
+	}
+	// The admin server that the previous leader gave this lock to schedules until
+	// that lease ends. It alone can go on at once.
+	if strings.HasPrefix(req.LockName, cluster.AdminSchedulerLockName) &&
+		time.Since(ms.Topo.GetLastLeaderChangeTime()) < LockDuration &&
+		(req.PreviousToken == 0 || time.Since(time.Unix(0, req.PreviousLockTime)) >= LockDuration) {
+		return resp, fmt.Errorf("the previous leader may have given %s to another", req.LockName)
 	}
 	// for fresh lease request
 	ts, token := ms.adminLocks.generateTokenLocked(req.LockName, req.ClientName)

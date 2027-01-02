@@ -211,7 +211,8 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	// registered view always has its metadata file.
 	metadataFileName, metadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+		reqErr := saveMetadataError("view metadata file", err)
+		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 		return
 	}
 	createReq.MetadataLocation = metadataLocation

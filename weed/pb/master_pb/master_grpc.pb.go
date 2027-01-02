@@ -50,6 +50,8 @@ const (
 	Seaweed_LookupBucketShard_FullMethodName      = "/master_pb.Seaweed/LookupBucketShard"
 	Seaweed_UpdateBucketShard_FullMethodName      = "/master_pb.Seaweed/UpdateBucketShard"
 	Seaweed_LeaseBucketShards_FullMethodName      = "/master_pb.Seaweed/LeaseBucketShards"
+	Seaweed_ListBucketNames_FullMethodName        = "/master_pb.Seaweed/ListBucketNames"
+	Seaweed_UpdateBucketNames_FullMethodName      = "/master_pb.Seaweed/UpdateBucketNames"
 	Seaweed_SetBucketAssignment_FullMethodName    = "/master_pb.Seaweed/SetBucketAssignment"
 )
 
@@ -88,6 +90,8 @@ type SeaweedClient interface {
 	LookupBucketShard(ctx context.Context, in *LookupBucketShardRequest, opts ...grpc.CallOption) (*LookupBucketShardResponse, error)
 	UpdateBucketShard(ctx context.Context, in *UpdateBucketShardRequest, opts ...grpc.CallOption) (*UpdateBucketShardResponse, error)
 	LeaseBucketShards(ctx context.Context, in *LeaseBucketShardsRequest, opts ...grpc.CallOption) (*LeaseBucketShardsResponse, error)
+	ListBucketNames(ctx context.Context, in *ListBucketNamesRequest, opts ...grpc.CallOption) (*ListBucketNamesResponse, error)
+	UpdateBucketNames(ctx context.Context, in *UpdateBucketNamesRequest, opts ...grpc.CallOption) (*UpdateBucketNamesResponse, error)
 	SetBucketAssignment(ctx context.Context, in *SetBucketAssignmentRequest, opts ...grpc.CallOption) (*SetBucketAssignmentResponse, error)
 }
 
@@ -427,6 +431,26 @@ func (c *seaweedClient) LeaseBucketShards(ctx context.Context, in *LeaseBucketSh
 	return out, nil
 }
 
+func (c *seaweedClient) ListBucketNames(ctx context.Context, in *ListBucketNamesRequest, opts ...grpc.CallOption) (*ListBucketNamesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListBucketNamesResponse)
+	err := c.cc.Invoke(ctx, Seaweed_ListBucketNames_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *seaweedClient) UpdateBucketNames(ctx context.Context, in *UpdateBucketNamesRequest, opts ...grpc.CallOption) (*UpdateBucketNamesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateBucketNamesResponse)
+	err := c.cc.Invoke(ctx, Seaweed_UpdateBucketNames_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *seaweedClient) SetBucketAssignment(ctx context.Context, in *SetBucketAssignmentRequest, opts ...grpc.CallOption) (*SetBucketAssignmentResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetBucketAssignmentResponse)
@@ -472,6 +496,8 @@ type SeaweedServer interface {
 	LookupBucketShard(context.Context, *LookupBucketShardRequest) (*LookupBucketShardResponse, error)
 	UpdateBucketShard(context.Context, *UpdateBucketShardRequest) (*UpdateBucketShardResponse, error)
 	LeaseBucketShards(context.Context, *LeaseBucketShardsRequest) (*LeaseBucketShardsResponse, error)
+	ListBucketNames(context.Context, *ListBucketNamesRequest) (*ListBucketNamesResponse, error)
+	UpdateBucketNames(context.Context, *UpdateBucketNamesRequest) (*UpdateBucketNamesResponse, error)
 	SetBucketAssignment(context.Context, *SetBucketAssignmentRequest) (*SetBucketAssignmentResponse, error)
 	mustEmbedUnimplementedSeaweedServer()
 }
@@ -575,6 +601,12 @@ func (UnimplementedSeaweedServer) UpdateBucketShard(context.Context, *UpdateBuck
 }
 func (UnimplementedSeaweedServer) LeaseBucketShards(context.Context, *LeaseBucketShardsRequest) (*LeaseBucketShardsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method LeaseBucketShards not implemented")
+}
+func (UnimplementedSeaweedServer) ListBucketNames(context.Context, *ListBucketNamesRequest) (*ListBucketNamesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListBucketNames not implemented")
+}
+func (UnimplementedSeaweedServer) UpdateBucketNames(context.Context, *UpdateBucketNamesRequest) (*UpdateBucketNamesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateBucketNames not implemented")
 }
 func (UnimplementedSeaweedServer) SetBucketAssignment(context.Context, *SetBucketAssignmentRequest) (*SetBucketAssignmentResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetBucketAssignment not implemented")
@@ -1118,6 +1150,42 @@ func _Seaweed_LeaseBucketShards_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Seaweed_ListBucketNames_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListBucketNamesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedServer).ListBucketNames(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Seaweed_ListBucketNames_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedServer).ListBucketNames(ctx, req.(*ListBucketNamesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Seaweed_UpdateBucketNames_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateBucketNamesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SeaweedServer).UpdateBucketNames(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Seaweed_UpdateBucketNames_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SeaweedServer).UpdateBucketNames(ctx, req.(*UpdateBucketNamesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Seaweed_SetBucketAssignment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetBucketAssignmentRequest)
 	if err := dec(in); err != nil {
@@ -1250,6 +1318,14 @@ var Seaweed_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LeaseBucketShards",
 			Handler:    _Seaweed_LeaseBucketShards_Handler,
+		},
+		{
+			MethodName: "ListBucketNames",
+			Handler:    _Seaweed_ListBucketNames_Handler,
+		},
+		{
+			MethodName: "UpdateBucketNames",
+			Handler:    _Seaweed_UpdateBucketNames_Handler,
 		},
 		{
 			MethodName: "SetBucketAssignment",

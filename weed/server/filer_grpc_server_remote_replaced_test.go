@@ -176,6 +176,17 @@ func TestCacheRemoteObjectFollowsAReplacedObject(t *testing.T) {
 	}
 }
 
+// The entry of a remote object never expires, so what it lists may not either.
+func TestCachedRemoteObjectDoesNotExpire(t *testing.T) {
+	volume := &readingVolume{}
+	fs, _, _ := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b", Ttl: "3m"}))
+
+	cached, err := cacheObject(fs)
+	require.NoError(t, err)
+	require.Equal(t, "0123456789", volume.content(cached.GetChunks()))
+}
+
 // Each of up to a thousand chunks of a replaced object would be refused.
 func TestCacheRemoteObjectStopsAtTheFirstRefusal(t *testing.T) {
 	volume := &readingVolume{}

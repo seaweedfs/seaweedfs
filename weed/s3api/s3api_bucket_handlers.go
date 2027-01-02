@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,11 +26,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -160,6 +164,9 @@ func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner s
 	if !s3a.iam.isEnabled() {
 		return true, nil
 	}
+	// The query of ListBuckets is not about the bucket: ?location would name
+	// another action, and its prefix is not one of keys.
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
 		return false, nil
 	}
@@ -276,6 +283,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	requestHasACL := hasExplicitBucketACL(r)
 
 	// Object Lock is set in the same call that creates the bucket.
+	if onlyInQuery(r, s3_constants.AmzBucketObjectLockEnabled) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Whether ACLs count in the bucket, and who owns what others upload.
@@ -474,6 +485,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
+		if errors.Is(err, filer_pb.ErrBucketNameTaken) {
+			glog.V(1).Infof("PutBucketHandler: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrBucketAlreadyExists)
+			return
+		}
 		glog.Errorf("PutBucketHandler mkdir: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
@@ -571,7 +587,7 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	if !s3a.option.AllowDeleteBucketNotEmpty {
-		if hasUserObjects, err := s3a.bucketHasUserObjects(bucket); err != nil {
+		if hasUserObjects, err := s3a.bucketHasUserObjects(r.Context(), bucket); err != nil {
 			glog.Errorf("failed to list bucket %s: %v", bucket, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return
@@ -626,29 +642,173 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	s3a.removeBucketCopy(bucket, deleted.GetMetadataEvent())
 	stats_collect.DeleteBucketMetrics(bucket)
 
-	// Prune identity actions that were scoped to this bucket via s3.configure.
-	// Use a bounded background context so the cleanup survives client disconnect;
-	// the bucket is already gone and this is best-effort bookkeeping.
-	if s3a.iam != nil {
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
-			glog.Errorf("DeleteBucketHandler: failed to prune IAM actions for bucket %s: %v", bucket, err)
-		}
-		cancel()
-	}
+	s3a.PruneBucketActions(bucket)
 
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 }
+
+// PruneBucketActions removes the identity actions that were scoped to a deleted
+// bucket via s3.configure. It uses a bounded background context so the cleanup
+// survives client disconnect; the bucket is already gone and this is best-effort
+// bookkeeping.
+func (s3a *S3ApiServer) PruneBucketActions(bucket string) {
+	if s3a.iam == nil {
+		return
+	}
+	if kept, err := s3a.otherBucketHasName(bucket); err != nil || kept {
+		glog.Warningf("keep the IAM actions for bucket %s: another one has its name: %v, error: %v", bucket, kept, err)
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s3a.iam.PruneBucketFromConfiguration(pruneCtx, bucket); err != nil {
+		glog.Errorf("failed to prune IAM actions for deleted bucket %s: %v", bucket, err)
+	}
+}
+
+// otherBucketHasName tells whether a bucket is left after one of the name was
+// deleted: table buckets do not follow the configured folder, so an S3 bucket
+// and a table bucket can share a name, and actions do not say which they mean.
+func (s3a *S3ApiServer) otherBucketHasName(bucket string) (bool, error) {
+	if s3a.option.BucketsPath == s3tables.TablesPath {
+		return false, nil
+	}
+	for _, dir := range []string{s3a.option.BucketsPath, s3tables.TablesPath} {
+		entry, err := s3a.getEntry(dir, bucket)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if dir == s3a.option.BucketsPath || s3tables.IsTableBucketEntry(entry) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// bucketSettleTimeout bounds the wait for filers that disagree about an object.
+const bucketSettleTimeout = 5 * time.Second
 
 // bucketHasUserObjects checks whether a bucket contains any user objects.
 // Empty directories left behind by deleted objects and the .uploads staging
 // folder do not count as user objects; stored versions inside a <key>.versions
 // directory do.
-func (s3a *S3ApiServer) bucketHasUserObjects(bucket string) (bool, error) {
-	return s3a.dirHasUserObjects(s3a.option.BucketsPath + "/" + bucket)
+//
+// Filers with their own stores follow each other with a delay, and an object is
+// written and deleted on the filer that owns its key. So all filers are asked,
+// and an object that its owner does not have is either on its way there or
+// deleted: which one shows when the filers agree. Until then it counts.
+func (s3a *S3ApiServer) bucketHasUserObjects(ctx context.Context, bucket string) (bool, error) {
+	settleCtx, cancel := context.WithTimeout(ctx, bucketSettleTimeout)
+	defer cancel()
+	for {
+		dir, name, err := s3a.findUserObject(ctx, bucket)
+		if err != nil || name == "" {
+			return false, err
+		}
+		object := strings.TrimPrefix(dir+"/"+name, s3a.bucketDir(bucket)+"/")
+		if key, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
+			object = strings.TrimPrefix(key, s3a.bucketDir(bucket)+"/")
+		}
+		owner := s3a.routableWriteOwner(bucket, object)
+		if owner == "" {
+			return true, nil
+		}
+		entry, err := s3a.lookupEntryOnFiler(settleCtx, owner, dir, name)
+		isGone := errors.Is(err, filer_pb.ErrNotFound) || err == nil && entry.IsDirectory && !entry.IsDirectoryKeyObject()
+		if !isGone {
+			return true, nil
+		}
+		select {
+		case <-settleCtx.Done():
+			return true, nil
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
-func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
+// findUserObject returns an object that any filer lists in the bucket, or no name.
+func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir, name string, err error) {
+	root := s3a.bucketDir(bucket)
+	dir, name, err = firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+		return s3a.list(dir, "", startFrom, false, limit)
+	})
+	if err != nil || name != "" || s3a.filerClient == nil {
+		return
+	}
+	filers := s3a.filerClient.GetAllFilers()
+	if len(filers) == 1 {
+		return
+	}
+	// The current one too: it may be another than the one listed above.
+	var mu sync.Mutex
+	var asking sync.WaitGroup
+	for _, filer := range filers {
+		if s3a.silentFilers.has(filer) {
+			continue // but not one that was only slow: it may have the object
+		}
+		asking.Go(func() {
+			foundDir, foundName, askErr := firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+				return s3a.listOnFiler(ctx, filer, dir, startFrom, limit)
+			})
+			if askErr != nil {
+				// a filer that is down does not keep buckets from being deleted
+				glog.Warningf("look for objects of bucket %s on filer %s: %v", bucket, filer, askErr)
+				return
+			}
+			if foundName != "" {
+				mu.Lock()
+				dir, name = foundDir, foundName
+				mu.Unlock()
+			}
+		})
+	}
+	asking.Wait()
+	if name == "" {
+		err = ctx.Err() // then the filers were not all asked
+	}
+	return
+}
+
+// listOnFiler also returns what the filer listed before an error, in any attempt.
+// SeaweedList would hold the last entry back until the listing goes on or ends.
+func (s3a *S3ApiServer) listOnFiler(ctx context.Context, filer pb.ServerAddress, dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, bucketAskTimeout)
+	defer cancel()
+	err = listRetry(dir, func() error {
+		var listed []*filer_pb.Entry
+		err := s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
+			stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, StartFromFileName: startFrom, Limit: limit})
+			if err != nil {
+				return err
+			}
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if resp.Entry != nil {
+					listed = append(listed, resp.Entry)
+				}
+			}
+		})
+		if err != nil {
+			entries = append(entries, listed...)
+			return err
+		}
+		entries = listed
+		return nil
+	})
+	return entries, len(entries) < int(limit), err
+}
+
+// firstUserObject walks the directories under root until it finds an object.
+func firstUserObject(root string, list func(dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error)) (inDir, name string, err error) {
 	dirs := []string{root}
 	for len(dirs) > 0 {
 		dir := dirs[len(dirs)-1]
@@ -658,24 +818,18 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 		// early; switch to larger batches to page through quickly.
 		limit := uint32(10)
 		for {
-			entries, isLast, err := s3a.list(dir, "", startFrom, false, limit)
-			if err != nil {
-				if isFilerNotFound(err) {
-					break // the directory was deleted between listing and walking it
-				}
-				return false, err
-			}
-			for _, entry := range entries {
+			entries, isLast, err := list(dir, startFrom, limit)
+			for _, entry := range entries { // also those before an error
 				startFrom = entry.Name
 				if entry.Name == "" || entry.Name == "." || entry.Name == ".." || strings.Contains(entry.Name, "/") {
 					continue
 				}
 				if !entry.IsDirectory {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// An explicit directory object counts even under a reserved name.
 				if entry.IsDirectoryKeyObject() {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// Multipart staging folders are invisible to object listing at
 				// every level, so they never count. A <key>.versions directory
@@ -685,13 +839,19 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 				}
 				dirs = append(dirs, dir+"/"+entry.Name)
 			}
+			if isFilerNotFound(err) {
+				break // the directory was deleted between listing and walking it
+			}
+			if err != nil {
+				return "", "", err
+			}
 			if isLast || len(entries) == 0 {
 				break
 			}
 			limit = 1000
 		}
 	}
-	return false, nil
+	return "", "", nil
 }
 
 // hasObjectsWithActiveLocks checks if any objects in the bucket have active retention or legal hold
@@ -957,11 +1117,11 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 
 // handleAutoCreateBucket attempts to auto-create a bucket and writes appropriate error responses
 // Returns true if the bucket was created successfully or already exists, false if an error was written
-func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, handlerName string) bool {
+func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string) bool {
 	if err := s3a.autoCreateBucket(r, bucket); err != nil {
 		glog.Warningf("%s: %v", handlerName, err)
 		// Check for specific errors to return appropriate S3 error codes
-		if errors.Is(err, ErrAutoCreateDisabled) {
+		if errors.Is(err, ErrAutoCreateDisabled) || errors.Is(err, filer_pb.ErrBucketNameTaken) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else if errors.Is(err, ErrInvalidBucketName) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
@@ -970,6 +1130,10 @@ func (s3a *S3ApiServer) handleAutoCreateBucket(w http.ResponseWriter, r *http.Re
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
+		return false
+	}
+	if code := s3a.checkNewBucket(r, object); code != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, code)
 		return false
 	}
 	return true

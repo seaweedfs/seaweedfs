@@ -466,6 +466,8 @@ async function deleteBucket() {
     if (!bucketToDelete) {
         return;
     }
+    // Another bucket can be picked before the answer comes.
+    const bucketName = bucketToDelete;
 
     try {
         const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketToDelete)}`), {
@@ -475,17 +477,22 @@ async function deleteBucket() {
         const result = await response.json();
 
         if (response.ok) {
-            // Success
-            showAlert(`Bucket "${bucketToDelete}" deleted successfully!`, 'success');
-
             // Close modal
             const modal = bootstrap.Modal.getInstance(document.getElementById('deleteBucketModal'));
             modal.hide();
 
-            // Refresh the page after a short delay
-            setTimeout(() => {
-                location.reload();
-            }, 1500);
+            if (result.users_with_permissions?.length) {
+                offerToRemoveBucketPermissions(bucketName, result.users_with_permissions);
+            } else if (result.warning) {
+                showAlertThenReload(`Bucket "${bucketName}" is deleted. ${result.warning}`, 'warning');
+            } else {
+                showAlert(`Bucket "${bucketName}" deleted successfully!`, 'success');
+
+                // Refresh the page after a short delay
+                setTimeout(() => {
+                    location.reload();
+                }, 1500);
+            }
         } else {
             // Error
             showAlert(result.error || 'Failed to delete bucket', 'danger');
@@ -495,7 +502,51 @@ async function deleteBucket() {
         showAlert('Network error occurred while deleting bucket', 'danger');
     }
 
-    bucketToDelete = '';
+    if (bucketToDelete === bucketName) {
+        bucketToDelete = '';
+    }
+}
+
+function showAlertThenReload(message, options) {
+    showAlert(message, options);
+    document.getElementById('globalAlertModal').addEventListener('hidden.bs.modal', () => location.reload(), { once: true });
+}
+
+// The permissions of users that name a deleted bucket stay unless they are removed here
+function offerToRemoveBucketPermissions(bucketName, users) {
+    const list = users => '<ul class="text-break">' + users.map(user =>
+        `<li><strong>${escapeHtml(user.username)}</strong>: ${escapeHtml(user.actions.join(', '))}` +
+        (user.is_static ? ' (set in the configuration file of the S3 server, change it there)' : '') + '</li>').join('') + '</ul>';
+    const message = `<p>Bucket "${escapeHtml(bucketName)}" is deleted. These users still have permissions that name it, and have them for a new bucket with this name too:</p>` + list(users);
+
+    if (users.every(user => user.is_static)) {
+        showAlertThenReload(message, { type: 'warning', isHtml: true });
+        return;
+    }
+    let confirmed = false;
+    showConfirm(message + '<p class="mb-0">Remove these permissions? Policies are not changed.</p>', async () => {
+        confirmed = true;
+        try {
+            const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/permissions`), { method: 'DELETE' });
+            const result = await response.json();
+            if (!response.ok) {
+                showAlertThenReload(result.error || 'Failed to remove the permissions', 'error');
+            } else if (result.users_with_permissions?.length) {
+                showAlertThenReload('<p>These permissions are still there:</p>' + list(result.users_with_permissions), { type: 'warning', isHtml: true });
+            } else {
+                location.reload();
+            }
+        } catch (error) {
+            console.error('Error removing permissions:', error);
+            showAlertThenReload('Network error occurred while removing the permissions', 'error');
+        }
+    }, { isHtml: true, title: 'Permissions for a deleted bucket' });
+    // Closed in any other way. The dialog can be hidden before the confirmation runs.
+    document.getElementById('globalConfirmModal').addEventListener('hidden.bs.modal', () => setTimeout(() => {
+        if (!confirmed) {
+            location.reload();
+        }
+    }, 0), { once: true });
 }
 
 // Refresh buckets list
@@ -713,27 +764,28 @@ function exportFilers() {
         return;
     }
 
-    const headers = ['Address', 'Version', 'Data Center', 'Rack', 'Created At'];
+    const headers = ['Address', 'Filer Group', 'Version', 'Data Center', 'Rack', 'Created At'];
     const rows = [];
 
     // Get table rows
     const tableRows = table.querySelectorAll('tbody tr');
     tableRows.forEach(row => {
         const cells = row.querySelectorAll('td');
-        if (cells.length >= 5) {
+        if (cells.length >= 6) {
             rows.push([
                 cells[0].textContent.trim(),
                 cells[1].textContent.trim(),
                 cells[2].textContent.trim(),
                 cells[3].textContent.trim(),
-                cells[4].textContent.trim()
+                cells[4].textContent.trim(),
+                cells[5].textContent.trim()
             ]);
         }
     });
 
     // Generate CSV
     const csvContent = [headers, ...rows]
-        .map(row => row.map(cell => `"${cell}"`).join(','))
+        .map(row => row.map(cell => `"${cell.replaceAll('"', '""')}"`).join(','))
         .join('\n');
 
     // Download

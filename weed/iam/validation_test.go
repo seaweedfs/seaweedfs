@@ -20,6 +20,8 @@ func TestValidateCallerSuppliedAccessKeyId(t *testing.T) {
 		{"mixed case alnum", "MyAppKey123", false},
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
+		{"form of a session's", "ASIA0123456789abcdef", true},
+		{"prefix of a session's ok", "ASIA0123456789ABCDEF", false},
 		{"slash rejected", "foo/bar", true},
 		{"equals rejected", "foo=bar", true},
 		{"dash rejected", "foo-bar", true},
@@ -58,6 +60,13 @@ func TestValidateCallerSuppliedSecretAccessKey(t *testing.T) {
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
 		{"non-alnum allowed in secret", "sec/ret=1", false},
+		{"spaces and other letters allowed", "sécret key", false},
+		{"line feed", "abcdefgh\n", true},
+		{"zero byte", "abcd\x00efgh", true},
+		{"C1 control character", "abcd\u0085efgh", true},
+		{"not UTF-8", "abcd\xffefgh", true},
+		{"U+FFFE", "abcdefgh\uFFFE", true},
+		{"U+FFFF", "abcdefgh\uFFFF", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,6 +90,7 @@ func TestValidateCallerSuppliedSecretAccessKeyFIPS140(t *testing.T) {
 		{"eight chars", "abcdefgh", true},
 		{"nine chars", "abcdefghi", true},
 		{"ten chars ok", "abcdefghij", false},
+		{"tab", "abcdefghij\t", true},
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
 	}

@@ -82,7 +82,7 @@ templ Layout(view ViewContext, content templ.Component) {
   isStoragePage := strings.HasPrefix(currentPath, "/storage/volumes") || strings.HasPrefix(currentPath, "/storage/ec-shards") || strings.HasPrefix(currentPath, "/storage/collections")
 
   // Detect if we're on a cluster page (but not storage page) to keep submenu expanded
-  isClusterPage := (strings.HasPrefix(currentPath, "/cluster/masters") || strings.HasPrefix(currentPath, "/cluster/volume-servers") || strings.HasPrefix(currentPath, "/cluster/filers") || strings.HasPrefix(currentPath, "/cluster/s3") || strings.HasPrefix(currentPath, "/cluster/vector-servers") || strings.HasPrefix(currentPath, "/cluster/mount-clients"))
+  isClusterPage := (strings.HasPrefix(currentPath, "/cluster/masters") || strings.HasPrefix(currentPath, "/cluster/volume-servers") || strings.HasPrefix(currentPath, "/cluster/filers") || strings.HasPrefix(currentPath, "/cluster/filer-groups") || strings.HasPrefix(currentPath, "/cluster/s3") || strings.HasPrefix(currentPath, "/cluster/vector-servers") || strings.HasPrefix(currentPath, "/cluster/mount-clients"))
 
   isDefaultWorkerPage := currentPath == "/plugin" ||
     strings.HasPrefix(currentPath, "/plugin/configuration") ||
@@ -133,6 +133,12 @@ templ Layout(view ViewContext, content templ.Component) {
                 <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="User menu">
                     <i class="bi bi-person"></i>
                 </button>
+
+                if view.FilerGroup != "" {
+                    <a class="badge bg-primary text-decoration-none" id="current-filer-group" href={ templ.SafeURL(view.ClusterURLPrefix + "/cluster/filer-groups") } title="Buckets, files, users and topics on this page are of this filer group. Click to choose another.">
+                        <i class="bi bi-collection me-1"></i>Filer group: { view.FilerGroup }
+                    </a>
+                }
 
                 <div class="collapse navbar-collapse" id="navbarNav">
                     <ul class="navbar-nav ms-auto align-items-lg-center">
@@ -186,6 +192,11 @@ templ Layout(view ViewContext, content templ.Component) {
                                     <li class="nav-item">
                                         <a class="nav-link py-2" href={ view.P("/cluster/volume-servers") }>
                                             <i class="bi bi-server me-2"></i>Volume Servers
+                                        </a>
+                                    </li>
+                                    <li class="nav-item">
+                                        <a class="nav-link py-2" href={ templ.SafeURL(view.ClusterURLPrefix + "/cluster/filer-groups") }>
+                                            <i class="bi bi-collection me-2"></i>Filer Groups
                                         </a>
                                     </li>
                                     <li class="nav-item">

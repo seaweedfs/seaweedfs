@@ -490,7 +490,10 @@ async fn previews_rows_of_a_table() {
 
     let provider = LancePreview::new(cluster(&url).await);
     let id = vec!["vec".to_string(), "ml".to_string(), "previewme".to_string()];
-    let preview = provider.preview(&id, 4).await.expect("preview the table");
+    let preview = provider
+        .preview(None, &id, 4)
+        .await
+        .expect("preview the table");
 
     assert_eq!(preview.columns, vec!["id".to_string(), "vec".to_string()]);
     assert_eq!(preview.total_rows, 6, "total is the table, not the sample");

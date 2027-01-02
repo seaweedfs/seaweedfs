@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -26,7 +29,7 @@ func (c *commandS3GroupDelete) Help() string {
 
 	s3.group.delete -name <groupname>
 
-	The group must have no members and no attached policies.
+	The group must have no members and no policies, attached or inline.
 `
 }
 
@@ -45,30 +48,28 @@ func (c *commandS3GroupDelete) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		err := credential.ChangeGroupOfFiler(ctx, client, *name, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if stored == nil {
+				return nil, fmt.Errorf("group %s not found", *name)
+			}
+			if len(stored.Members) > 0 {
+				return nil, fmt.Errorf("cannot delete group %s: has %d member(s)", *name, len(stored.Members))
+			}
+			if len(stored.PolicyNames) > 0 {
+				return nil, fmt.Errorf("cannot delete group %s: has %d attached policy(ies)", *name, len(stored.PolicyNames))
+			}
+			inline, err := client.ListGroupInlinePolicies(ctx, &iam_pb.ListGroupInlinePoliciesRequest{GroupName: *name})
+			if err != nil && status.Code(err) != codes.Unimplemented {
+				return nil, fmt.Errorf("list the inline policies of group %s: %w", *name, err)
+			}
+			if count := len(inline.GetPolicies()); count > 0 {
+				return nil, fmt.Errorf("cannot delete group %s: has %d inline policy(ies)", *name, count)
+			}
+			return nil, nil
+		})
 		if err != nil {
 			return err
 		}
-		cfg := resp.GetConfiguration()
-		if cfg == nil {
-			return fmt.Errorf("no IAM configuration found")
-		}
-
-		for i, g := range cfg.Groups {
-			if g.Name == *name {
-				if len(g.Members) > 0 {
-					return fmt.Errorf("cannot delete group %s: has %d member(s)", *name, len(g.Members))
-				}
-				if len(g.PolicyNames) > 0 {
-					return fmt.Errorf("cannot delete group %s: has %d attached policy(ies)", *name, len(g.PolicyNames))
-				}
-				cfg.Groups = append(cfg.Groups[:i], cfg.Groups[i+1:]...)
-				if _, err := client.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: cfg}); err != nil {
-					return err
-				}
-				return json.NewEncoder(writer).Encode(map[string]string{"deleted": *name})
-			}
-		}
-		return fmt.Errorf("group %s not found", *name)
+		return json.NewEncoder(writer).Encode(map[string]string{"deleted": *name})
 	})
 }

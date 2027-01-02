@@ -118,6 +118,13 @@ func validateRequestPath(next http.Handler) http.Handler {
 				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 				return
 			}
+			if len(bucket) > s3_constants.MaxBucketNameLength {
+				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
+				return
+			}
+			// What keeps the name, as caches and metrics do, must not keep the
+			// request line that it is a part of.
+			vars["bucket"] = strings.Clone(bucket)
 		}
 		if object, ok := vars["object"]; ok {
 			if object == "" || !s3_constants.IsValidObjectKey(object) {

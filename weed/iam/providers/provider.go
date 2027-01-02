@@ -63,8 +63,9 @@ type ExternalIdentity struct {
 	// PrincipalTags are key/value pairs extracted from the AWS principal-tags
 	// namespace claim (`https://aws.amazon.com/tags/principal_tags`). They are
 	// surfaced as `aws:PrincipalTag/<key>` in the policy request context
-	// (subject to per-provider allowlist filtering at the STS layer).
-	PrincipalTags map[string]string `json:"principalTags,omitempty"`
+	// (subject to per-provider allowlist filtering at the STS layer). Each is a
+	// string, or a []string with several values.
+	PrincipalTags map[string]interface{} `json:"principalTags,omitempty"`
 
 	// ClaimPolicies are policy names pulled from the provider-configured
 	// PolicyClaim. Empty when the provider isn't running in claim-based

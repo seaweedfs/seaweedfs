@@ -56,9 +56,11 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 		"sub": "alice", "email": "alice@example.com",
 		"groups": []string{"staff", "guests"}, "roles": []interface{}{"reader", 7}, "level": 7, "external": true,
 		"custom:dept": "blue", "jwt:sub": "claimed", "aws:username": "claimed", "aws:Referer": "claimed",
-		"teams": []string{"red, blue", "green"}, "levels": []int{3, 1000000}, "nothing": nil, "none": []string{}, "is_admin": true,
+		"teams": []string{"red, blue", "green"}, "levels": []int{3, 1000000}, "number": int64(9007199254740993), "million": json.Number("1e6"),
+		"mixed": []interface{}{"blue", int64(9007199254740993), true, map[string]int{"id": 1}}, "nothing": nil, "none": []string{}, "is_admin": true,
 		"access":                map[string][]string{"roles": {"editor"}},
-		oidc.PrincipalTagsClaim: map[string]string{"team": "blue"},
+		oidc.PrincipalTagsClaim: map[string]interface{}{"team": "blue", "site": []string{"north", "south"}, "badge": 7},
+		"home":                  "north", "other": "south",
 	})
 
 	const everyone = `"Principal":"*"`
@@ -70,6 +72,14 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 		{"tag", `"StringEquals":{"aws:PrincipalTag/team":"blue"}`, true, ""},
 		{"another tag", `"StringEquals":{"aws:PrincipalTag/team":"red"}`, false, ""},
 		{"not the tag", `"StringNotEquals":{"aws:PrincipalTag/team":"blue"}`, false, ""},
+		{"first value of a tag", `"StringEquals":{"aws:PrincipalTag/site":"north"}`, true, ""},
+		{"second value of a tag", `"StringEquals":{"aws:PrincipalTag/site":"south"}`, true, ""},
+		{"not a value of a tag", `"StringNotEquals":{"aws:PrincipalTag/site":"south"}`, false, ""},
+		{"all values of a tag", `"ForAllValues:StringEquals":{"aws:PrincipalTag/site":["north","south"]}`, true, ""},
+		{"more values of a tag", `"ForAllValues:StringEquals":{"aws:PrincipalTag/site":"north"}`, false, ""},
+		{"variable of a tag", `"StringEquals":{"jwt:home":"${aws:PrincipalTag/site}"}`, true, ""},
+		{"variable of a tag, second value", `"StringEquals":{"jwt:other":"${aws:PrincipalTag/site}"}`, false, ""},
+		{"number in a tag", `"StringEquals":{"aws:PrincipalTag/badge":"7"}`, true, ""},
 		{"first group", `"StringEquals":{"jwt:groups":"staff"}`, true, ""},
 		{"second group", `"StringLike":{"jwt:groups":"gue*"}`, true, ""},
 		{"another group", `"StringEquals":{"jwt:groups":"admins"}`, false, ""},
@@ -89,6 +99,13 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 		{"part of a value of a list", `"StringEquals":{"jwt:teams":"blue"}`, false, ""},
 		{"list of numbers", `"NumericEquals":{"jwt:levels":"1000000"}`, true, ""},
 		{"text of a number in a list", `"StringEquals":{"jwt:levels":"1000000"}`, true, ""},
+		{"number with many digits", `"StringEquals":{"jwt:number":"9007199254740993"}`, true, ""},
+		{"number next to it", `"StringEquals":{"jwt:number":"9007199254740992"}`, false, ""},
+		{"number with an exponent", `"StringEquals":{"jwt:million":"1000000"}`, true, ""},
+		{"text beside an object", `"StringEquals":{"jwt:mixed":"blue"}`, true, ""},
+		{"number beside an object", `"StringEquals":{"jwt:mixed":"9007199254740993"}`, true, ""},
+		{"bool in a list", `"StringEquals":{"jwt:mixed":"true"}`, true, ""},
+		{"object in a list", `"StringEquals":{"jwt:mixed":"{\"id\":1}"}`, true, ""},
 		{"null claim", `"Null":{"jwt:nothing":"true"}`, true, ""},
 		{"empty list", `"Null":{"jwt:none":"true"}`, true, ""},
 		{"all of an empty list", `"ForAllValues:StringEquals":{"jwt:none":"staff"},"Null":{"jwt:none":"false"}`, false, ""},
@@ -119,7 +136,7 @@ func TestPoliciesKnowTheSameOfAWebIdentity(t *testing.T) {
 					provider := oidc.NewOIDCProvider("test-oidc")
 					require.NoError(t, provider.Initialize(&oidc.OIDCConfig{
 						Issuer: issuer, ClientID: "test-client", JWKSUri: issuer + "/jwks",
-						AllowedPrincipalTagKeys: []string{"team"},
+						AllowedPrincipalTagKeys: []string{"team", "site", "badge"},
 						RoleMapping:             &providers.RoleMapping{DefaultRole: roleArn},
 					}))
 					require.NoError(t, manager.RegisterIdentityProvider(provider))
