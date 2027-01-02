@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import textwrap
@@ -14,11 +15,19 @@ WORKFLOWS = sorted((ROOT / ".github/workflows").glob("block-*.yml"))
 CLEANED = [p for p in WORKFLOWS if "vars.BLOCK_RUNNER_LABEL" in p.read_text() or "- name: Clean job workspace" in p.read_text()]
 
 
+def own_runner_jobs(text):
+    """The workflow without its jobs on hosted runners, which are disposable."""
+    head, jobs = text.split("\njobs:\n", 1)
+    jobs = re.split(r"(?m)^(?=  [\w-]+:\n)", jobs)
+    return head + "\njobs:\n" + "".join(j for j in jobs if "\n    runs-on: ubuntu-latest\n" not in j)
+
+
 def step(text, name):
     marker = "      - name: " + name + "\n"
     if text.count(marker) != 1:
         raise AssertionError("missing or duplicate " + name)
-    return text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+    # It ends where the next step starts, or the next job.
+    return re.split(r"\n(?:      - name:| {0,5}\S)", text.split(marker, 1)[1], maxsplit=1)[0]
 
 
 def code(block):
@@ -42,6 +51,8 @@ class RunnerWorkspaceTests(unittest.TestCase):
     def test_every_job_checks_before_checkout_and_cleans_last_even_on_failure(self):
         for path in WORKFLOWS:
             text = path.read_text()
+            if "vars.BLOCK_RUNNER_LABEL" in text:
+                text = own_runner_jobs(text)
             before = step(text, "Runner free space")
             self.assertLess(text.index("- name: Runner free space"), text.index("- name: Checkout"), path.name)
             self.assertIn("working-directory: ${{ runner.temp }}", before)
