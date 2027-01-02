@@ -1,11 +1,14 @@
 package weed_server
 
 import (
+	"errors"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/query/json"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/tidwall/gjson"
 )
 
@@ -39,6 +42,16 @@ func (vs *VolumeServer) Query(req *volume_server_pb.QueryRequest, stream volume_
 		if n.Cookie != cookie {
 			glog.V(0).Infof("volume query failed to read fid cookie %s: %v", fid, err)
 			return err
+		}
+
+		if n.IsCompressed() {
+			data, err := util.DecompressData(n.Data)
+			// what an upload only says is compressed is stored as it is
+			if err != nil && !errors.Is(err, util.UnsupportedCompression) {
+				glog.V(0).Infof("volume query failed to decompress fid %s: %v", fid, err)
+				return err
+			}
+			n.Data = data
 		}
 
 		if req.InputSerialization.GetCsvInput() != nil {
