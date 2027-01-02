@@ -196,6 +196,7 @@ type dlmAsk struct {
 	ctx  context.Context
 	stop context.CancelFunc // ends ctx: the handle has got a lock
 	done chan struct{}      // closed when the open waits no more
+	err  error              // set before done: no lock server gave or refused the lock
 }
 
 // lockForWriting returns when fh holds the distributed lock on path, which all
@@ -217,8 +218,11 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 			fhActiveLock = wfs.fhLockTable.AcquireLock("lockForWriting", fh.fh, util.ExclusiveLock)
 			fh.dlmAsk = nil
 			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-			close(ask.done)
 			stopped := askCtx.Err() != nil && ctx.Err() == nil
+			if askCtx.Err() == nil {
+				ask.err = err
+			}
+			close(ask.done)
 			stop()
 			if locked || !stopped {
 				return err
@@ -231,6 +235,9 @@ func (wfs *WFS) lockForWriting(ctx context.Context, fh *FileHandle, path util.Fu
 		}
 		select {
 		case <-other.done:
+			if other.err != nil {
+				return other.err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}

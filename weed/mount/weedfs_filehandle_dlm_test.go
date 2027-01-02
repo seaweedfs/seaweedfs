@@ -65,9 +65,13 @@ type wholeFileLocks struct {
 	refused  chan string
 	granting func(name string) // runs before a lock is given
 	renaming func()            // runs in a rename, which then fails
+	noServer bool              // no lock server is there
 }
 
 func (f *wholeFileLocks) DistributedLock(ctx context.Context, r *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	if f.noServer {
+		return &filer_pb.LockResponse{Error: "no lock server found"}, nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	token, held := f.held[r.Name]
@@ -276,5 +280,30 @@ func TestDlmRenameOfAFileLockedAtItsNewPath(t *testing.T) {
 	wfs.ReleaseHandle(openFh)
 	if filer.holds("/file") {
 		t.Fatal("the lock was not given back at the last close")
+	}
+}
+
+// Without a lock server, the opens that wait for the one that asks fail with it,
+// not one after the other.
+func TestDlmWriteOpensWithoutALockServerFailTogether(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file")
+	filer.noServer = true
+	wfs.lockClient.NoServerWait = 2 * time.Second
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	started := time.Now()
+	codes := make(chan fuse.Status, 4)
+	for range cap(codes) {
+		go func() {
+			_, _, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDWR, 0, 0)
+			codes <- code
+		}()
+	}
+	for range cap(codes) {
+		if code := <-codes; code != fuse.Status(syscall.EAGAIN) {
+			t.Errorf("open = %v, want EAGAIN", code)
+		}
+	}
+	if took := time.Since(started); took > 4*time.Second {
+		t.Fatalf("the opens took %v, one after the other", took)
 	}
 }
