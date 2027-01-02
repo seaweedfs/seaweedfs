@@ -366,7 +366,7 @@ func restoreVolumeReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, l
 			deleteErr = deleteJournaledNeedles(grpcDialOption, server, vid, deleted)
 		}
 		if deleteErr != nil {
-			deleteErr = fmt.Errorf("%d files deleted during the encode are back there: %w", len(deleted), deleteErr)
+			deleteErr = fmt.Errorf("up to %d files deleted during the encode may be back there: %w", len(deleted), deleteErr)
 		}
 	}
 	if mountErr != nil {

@@ -121,7 +121,7 @@ func TestFailedEcEncodeReportsTheDeletesItCannotRepeat(t *testing.T) {
 
 	var out bytes.Buffer
 	rollbackFailedEcEncode(env, &out, []needle.VolumeId{5}, map[needle.VolumeId]string{5: ""}, map[needle.VolumeId][]wdclient.Location{5: down}, nil, 1)
-	if !strings.Contains(out.String(), "2 files deleted during the encode are back there") {
+	if !strings.Contains(out.String(), "up to 2 files deleted during the encode may be back there") {
 		t.Errorf("nothing said of the deletes that were not repeated: %s", out.String())
 	}
 }
