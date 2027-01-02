@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -47,4 +48,9 @@ func TestCopyFileReturnsTheDeleteJournalsOfAllDisks(t *testing.T) {
 	write(dirs[2], nil)
 	require.Equal(t, journal(1, 3, 5), copyJournal(math.MaxInt64))
 	require.Equal(t, journal(1, 3), copyJournal(2*types.NeedleIdSize))
+
+	for _, dir := range dirs {
+		require.NoError(t, os.Chtimes(erasure_coding.EcShardFileName("c", dir, 7)+".ecj", time.Unix(0, 0), time.Unix(0, 0)))
+	}
+	require.Equal(t, journal(1, 3, 5), copyJournal(math.MaxInt64))
 }

@@ -1443,6 +1443,7 @@ func (vs *VolumeServer) copyEcJournals(req *volume_server_pb.CopyFileRequest, st
 	deleted := make(map[types.NeedleId]struct{})
 	visited := make(map[string]struct{})
 	var modTsNs int64
+	journalFound := false
 	for _, location := range vs.store.Locations {
 		if location.IsUnavailable() {
 			glog.Warningf("copy the delete journals of ec volume %d without the one on %s, which is unavailable", req.VolumeId, location.Directory)
@@ -1461,6 +1462,7 @@ func (vs *VolumeServer) copyEcJournals(req *volume_server_pb.CopyFileRequest, st
 			if err != nil {
 				return err
 			}
+			journalFound = true
 			modTsNs = max(modTsNs, fileInfo.ModTime().UnixNano())
 			ids, _, err := erasure_coding.ReadEcjIds(fileName)
 			if err != nil {
@@ -1469,7 +1471,7 @@ func (vs *VolumeServer) copyEcJournals(req *volume_server_pb.CopyFileRequest, st
 			maps.Copy(deleted, ids)
 		}
 	}
-	if modTsNs == 0 {
+	if !journalFound {
 		if req.IgnoreSourceFileNotFound {
 			return nil
 		}

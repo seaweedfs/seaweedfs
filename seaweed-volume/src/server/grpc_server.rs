@@ -8714,9 +8714,10 @@ async fn copy_ec_journals(
     paths: std::collections::BTreeSet<String>,
     req: volume_server_pb::CopyFileRequest,
 ) -> Result<Response<BoxStream<volume_server_pb::CopyFileResponse>>, Status> {
-    let (deleted, mod_ts_ns) = tokio::task::spawn_blocking(move || {
+    let (deleted, mod_ts_ns, found) = tokio::task::spawn_blocking(move || {
         let mut deleted = std::collections::BTreeSet::new();
         let mut mod_ts_ns = 0i64;
+        let mut found = false;
         for path in paths {
             let metadata = match std::fs::metadata(&path) {
                 Ok(metadata) => metadata,
@@ -8730,15 +8731,16 @@ async fn copy_ec_journals(
                 .modified()?
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64);
+            found = true;
             mod_ts_ns = mod_ts_ns.max(modified);
             deleted.extend(read_ecj_ids(&path)?.0);
         }
-        Ok::<_, std::io::Error>((deleted.into_iter().collect::<Vec<_>>(), mod_ts_ns))
+        Ok::<_, std::io::Error>((deleted.into_iter().collect::<Vec<_>>(), mod_ts_ns, found))
     })
     .await
     .map_err(|e| Status::internal(e.to_string()))?
     .map_err(|e| Status::internal(format!("read .ecj of ec volume {}: {}", req.volume_id, e)))?;
-    if mod_ts_ns == 0 && !req.ignore_source_file_not_found {
+    if !found && !req.ignore_source_file_not_found {
         return Err(Status::not_found(format!(
             "CopyFile not found ec volume id {}",
             req.volume_id
@@ -8754,7 +8756,7 @@ async fn copy_ec_journals(
             modified_ts_ns: 0,
         })
         .collect();
-    if responses.is_empty() && mod_ts_ns != 0 {
+    if responses.is_empty() && found {
         responses.push(Default::default());
     }
     if let Some(first) = responses.first_mut() {
@@ -22385,6 +22387,16 @@ mod tests {
         std::fs::write(format!("{}/1.ecj", dirs[1]), journal(&[3, 1])).unwrap();
         assert_eq!(copy(i64::MAX as u64).await, (journal(&[1, 3, 5]), true));
         assert_eq!(copy(16).await, (journal(&[1, 3]), true));
+
+        for dir in &dirs {
+            std::fs::File::options()
+                .write(true)
+                .open(format!("{dir}/1.ecj"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        assert_eq!(copy(i64::MAX as u64).await, (journal(&[1, 3, 5]), false));
 
         for dir in &dirs {
             std::fs::remove_file(format!("{dir}/1.ecj")).unwrap();
