@@ -108,8 +108,9 @@ s3:
 * With `networkPolicy.enabled`, let the releases reach each other through
   `networkPolicy.extraIngress`. S3 gateways forward requests for a bucket of
   another group to the gateways of that group.
-* `createBuckets` has no effect in a release without a master. Create the buckets
-  of a group through its S3 gateway or on the admin pages of the group.
+* `s3.createBuckets` creates buckets in the filer group of the release.
+* In the pods of a group, start the shell with its name:
+  `weed shell -filerGroup=east`.
 
 To keep an admin server to one group, set `admin.extraArgs: ["-filerGroup=east"]`.
 

@@ -626,7 +626,7 @@ checksum/volume-https: {{ sha256sum . | quote }}
 {{-   if and .Values.allInOne.s3.enabled .Values.allInOne.s3.createBuckets -}}
 true
 {{-   end -}}
-{{- else if .Values.master.enabled -}}
+{{- else if or .Values.master.enabled .Values.global.seaweedfs.masterServer -}}
 {{-   if and (or .Values.filer.s3.enabled .Values.s3.enabled) (or .Values.s3.createBuckets .Values.filer.s3.createBuckets) -}}
 true
 {{-   end -}}

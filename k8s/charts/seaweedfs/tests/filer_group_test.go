@@ -44,15 +44,61 @@ func TestFilerGroupRelease(t *testing.T) {
 			t.Errorf("filer has no %s in %q", want, flags)
 		}
 	}
-	for _, item := range firstContainer(findDocument(documents, "StatefulSet", "vector-test-seaweedfs-filer"))["env"].([]interface{}) {
-		// weed shell in the pod reads this one.
-		if env := item.(map[string]interface{}); env["name"] == "WEED_CLUSTER_SW_MASTER" && env["value"] != "cluster-master.storage:9333" {
-			t.Errorf("WEED_CLUSTER_SW_MASTER is %v", env["value"])
-		}
+	// weed shell in the pod reads this one.
+	if got := envValue(documents, "StatefulSet", "vector-test-seaweedfs-filer", "WEED_CLUSTER_SW_MASTER"); got != "cluster-master.storage:9333" {
+		t.Errorf("WEED_CLUSTER_SW_MASTER is %q", got)
 	}
 	for _, component := range []string{"master", "volume", "admin"} {
 		if findDocument(documents, "StatefulSet", "vector-test-seaweedfs-"+component) != nil {
 			t.Errorf("the release has a %s", component)
 		}
+	}
+}
+
+func envValue(documents []map[string]interface{}, kind, name, key string) string {
+	for _, item := range firstContainer(findDocument(documents, kind, name))["env"].([]interface{}) {
+		if env := item.(map[string]interface{}); env["name"] == key {
+			value, _ := env["value"].(string)
+			return value
+		}
+	}
+	return ""
+}
+
+func TestCreateBucketsInFilerGroup(t *testing.T) {
+	bucket := "s3.createBuckets[0].name=data"
+	for _, c := range []struct {
+		name       string
+		settings   []string
+		inGroup    bool
+		master     string
+		waitMaster bool
+	}{
+		{"own master", []string{"s3.enabled=true", bucket}, false, "vector-test-seaweedfs-master.default:9333", true},
+		{"own master and a group", []string{"s3.enabled=true", bucket, "filer.filerGroup=east"}, true, "vector-test-seaweedfs-master.default:9333", true},
+		{"masters of another release", []string{"s3.enabled=true", bucket, "filer.filerGroup=east", "master.enabled=false", "global.seaweedfs.masterServer=m0:9333\\,m1:9333"}, true, "m0:9333,m1:9333", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, documents := render(t, c.settings...)
+			hook := findDocument(documents, "Job", "vector-test-bucket-hook")
+			if hook == nil {
+				t.Fatal("no bucket hook")
+			}
+			script := firstContainer(hook)["command"].([]interface{})[2].(string)
+			for _, call := range strings.Split(script, "/usr/bin/weed shell")[1:] {
+				if got := strings.HasPrefix(call, " -filerGroup=east"); got != c.inGroup {
+					t.Errorf("weed shell names the group: %v\n%s", got, script)
+				}
+			}
+			if got := strings.Contains(script, `wait_for_service "http://$WEED_CLUSTER_SW_MASTER`); got != c.waitMaster {
+				t.Errorf("waits for the master: %v", got)
+			}
+			if got := envValue(documents, "Job", "vector-test-bucket-hook", "WEED_CLUSTER_SW_MASTER"); got != c.master {
+				t.Errorf("WEED_CLUSTER_SW_MASTER is %q, want %q", got, c.master)
+			}
+			if got, want := envValue(documents, "Job", "vector-test-bucket-hook", "WEED_CLUSTER_SW_FILER"), "vector-test-seaweedfs-filer-client.default:8888"; got != want {
+				t.Errorf("WEED_CLUSTER_SW_FILER is %q, want %q", got, want)
+			}
+		})
 	}
 }
