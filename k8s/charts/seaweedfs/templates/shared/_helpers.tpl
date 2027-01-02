@@ -497,8 +497,12 @@ Compute the master service address to be used in cluster env vars.
 If allInOne is enabled, point to the all-in-one service; otherwise, point to the master service.
 */}}
 {{- define "seaweedfs.cluster.masterAddress" -}}
+{{- if and .Values.global.seaweedfs.masterServer (not .Values.master.enabled) (not .Values.allInOne.enabled) -}}
+{{- .Values.global.seaweedfs.masterServer -}}
+{{- else -}}
 {{- $component := ternary "all-in-one" "master" .Values.allInOne.enabled -}}
 {{- printf "%s.%s:%d" (include "seaweedfs.componentName" (list . $component)) (include "seaweedfs.namespace" .) (int .Values.master.port) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
