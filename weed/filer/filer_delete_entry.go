@@ -691,9 +691,13 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	// only a non-recursive delete lists it, to refuse one that has children.
 	dropsWholeBucket := isDeletingBucket && f.Store.CanDropWholeBucket()
 	listedChildren := !dropsWholeBucket || !isRecursive
+	pageSize := PaginationSize
+	if !isRecursive {
+		pageSize = 1 // is enough to refuse it
+	}
 	if listedChildren {
 		for {
-			entries, _, err := f.ListDirectoryEntries(ctx, entry.FullPath, lastFileName, includeLastFile, PaginationSize, "", "", "")
+			entries, _, err := f.ListDirectoryEntries(ctx, entry.FullPath, lastFileName, includeLastFile, int64(pageSize), "", "", "")
 			if err != nil {
 				// nothing was deleted; a leftover tombstone would hide the
 				// still-existing remote children
@@ -794,7 +798,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 				}
 			}
 
-			if len(entries) < PaginationSize {
+			if len(entries) < pageSize {
 				listings++
 				// an upload has no folders
 				if !looksAgain || children != nil || leftBelow != nil || len(walked) == len(emptied) || listings > 3 {

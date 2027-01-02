@@ -1997,12 +1997,17 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// Unlike a guarded delete it retains and demotes the excluded marker.
 	retainMarker := s3Versions && rc.ExcludeName == "v_null" && rc.OnlyIfCurrentName == ""
 	limit := int64(math.MaxInt32)
-	if ordered && !rc.Descending && rc.ExcludeName == "" {
+	if ordered && !rc.Descending {
 		limit = 1
+		if rc.ExcludeName != "" {
+			limit = 2
+		}
 	}
 	var chosen *filer.Entry
 	var chosenID string
+	var visited int64
 	visit := func(entry *filer.Entry) (bool, error) {
+		visited++
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
 		}
@@ -2033,9 +2038,9 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	if err != nil {
 		return nil, err
 	}
-	// An inverted write normally needs just one entry. Continue past a
-	// legacy prefix or an unrelated child that sorted before the versions.
-	if s3Versions && limit == 1 && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
+	// An inverted write normally needs just one entry, and a delete two. Continue
+	// past a legacy prefix or an unrelated child that sorted before the versions.
+	if s3Versions && visited == limit && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
 		if _, err := fs.filer.StreamListDirectoryEntries(ctx, dir, last, false, math.MaxInt32, "", "", "", visit); err != nil {
 			return nil, err
 		}
